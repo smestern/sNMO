@@ -72,6 +72,7 @@ def test_check_backend_spk():
     arr = load(os.path.join(file_path, 'demo_spikes_N4.joblib'))
     out = cast_backend_spk(arr)
     assert np.isclose(out[0], arr[0]).all(); print("test case 13 passed")
+    assert out.shape[0] == len(arr); print("test case 14 passed")
 
     # arr = load(os.path.join(file_path, 'spks.pkl'))
     # out = cast_backend_spk(arr)

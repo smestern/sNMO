@@ -1,6 +1,6 @@
 import numpy as np
 from scipy import stats
-from brian2 import SpikeMonitor, Quantity, second, ms, SpikeGeneratorGroup
+from brian2 import SpikeMonitor, Quantity, second, ms, SpikeGeneratorGroup, units
 
 import matplotlib.pyplot as plt
 try:
@@ -19,57 +19,36 @@ except:
 #% MISC utils %#
 #Tools for loading or transforming spike trains
 
-def cast_backend_spk(spike_trains, check_each=False):
+def process_spike_train(st):
+    if isinstance(st, Quantity):
+        return st / second
+    elif isinstance(st, SpikeTrain):
+        return np.array(st)
+    elif isinstance(st, SpikeMonitor):
+        return [st.spike_trains()[x] / second for x in st.spike_trains().keys()]
+    elif isinstance(st, dict):
+        return [process_spike_train(v) for k, v in st.items()]
+    else:
+        return np.array(st)
+
+def cast_backend_spk(spike_trains):
     """
     Checks the backend of the spike trains, and transforms them into a list of numpy arrays, should be used for all functions.
     removes brian2 units and brian2 backends
     takes:
         spike_trains: the spike trains to check. Can be a list of spike trains, a list of lists of spike trains, a dict of spike trains, a brian2 spike monitor, or a neo spike train
-        check_each: whether to check each spike train individually, or assume they are all the same
     returns:
         spike_trains: a list of spike trains
-        
     """
-    #should transform individual spike trains into a list of spike trains
     if isinstance(spike_trains, list) or isinstance(spike_trains, np.ndarray):
-        #check the shape/len
-        if len(spike_trains) < 1: #if the list is empty, return it but check for units
-            if isinstance(spike_trains, Quantity):
-                spike_trains = spike_trains / second
-            else:
-                spike_trains = np.array(spike_trains)
-        elif isinstance(spike_trains[0], list) or isinstance(spike_trains[0], np.ndarray):
-            #check if the spike trains are in brian2 format e.g. have units
-            #this may be the bottom of the recursion, so check the shape/len
-            if isinstance(spike_trains[0], Quantity):
-                spike_trains = [x / second for x in spike_trains] # probably a single spike train, so just remove the units
-                #make into an array
-                try:
-                    spike_trains = np.array(spike_trains)
-                except:
-                    spike_trains = np.array(spike_trains, dtype=object)
-            elif np.isscalar(spike_trains[0]):
-                spike_trains = np.array(spike_trains) #do nothing if it is a scalar, likely a list of spike times
-            elif len(spike_trains[0]) <= 1:
-                spike_trains = [np.array(x / second) for x in spike_trains]
-            else:
-                spike_trains = [cast_backend_spk(x) for x in spike_trains]   #recursively call the function
-    elif isinstance(spike_trains, SpikeMonitor): #check if the spike trains are in brian2 format
-        spike_trains = spike_trains.spike_trains()
-        #this is now a dict of spike trains, we need to transform it into a list of spike trains
-        spike_trains = [spike_trains[x]/second for x in spike_trains.keys()] #also remove the b2 untis
-    #check if the spike trains are in neo format
-    elif isinstance(spike_trains, SpikeTrain):
-        spike_trains = [spike_trains]
-    elif isinstance(spike_trains, dict):
-        #check if the spike trains are in brian2 format e.g. have units
-        if isinstance(spike_trains[list(spike_trains.keys())[0]], Quantity):
-            spike_trains = [ np.array(v / second)for k, v in spike_trains.items()]
+        if len(spike_trains) < 1:
+            return process_spike_train(spike_trains)
+        elif isinstance(spike_trains[0], list) or (isinstance(spike_trains[0], np.ndarray) and isinstance(spike_trains[0], units.fundamentalunits.Quantity)==False):
+            return [cast_backend_spk(x) for x in spike_trains]
         else:
-            spike_trains = [ np.array(v) for k, v in spike_trains.items()]
+            return process_spike_train(spike_trains)
     else:
-        raise Exception("Spike trains not in a recognized format")
-    return spike_trains
+        return process_spike_train(spike_trains)
     
 def build_n_train(isi, n=2, padding=np.nan, truncate=True):
     """Builds a n-dimensional isi array from a 1D isi array. For use in the swasserstein distance functions, and the joint-ISI plots
