@@ -7,7 +7,7 @@ from brian2 import SpikeGeneratorGroup, SpikeMonitor, Network
 from joblib import dump, load
 
 import os
-TEST_SPIKE_MON = False
+TEST_SPIKE_MON = True
 file_path = os.path.dirname(os.path.realpath(__file__))
 def test_check_backend_spk():
     print("Testing check_backend_spk")
@@ -38,6 +38,13 @@ def test_check_backend_spk():
     arr_dict = {i: arr[i]*ms for i in range(arr.shape[0])}
     out = cast_backend_spk(arr_dict)
     assert np.isclose(out[0], arr[0]/1000).all(); print("test case 5 passed")
+
+    #test case 6: check_backend_spk should handle a ragged array
+    arr = np.random.randint(0, 100, (1000, 100))
+    arr_units = [i[:np.random.randint(100)]*ms for i in arr]
+    arr_units[0] = arr_units[0][:50]  # make the first
+    out = cast_backend_spk(arr_units)
+    assert np.isclose(out[0][0], arr_units[0][0]/second).all(); print("test case 6 passed")
 
 
     if TEST_SPIKE_MON:
@@ -74,9 +81,7 @@ def test_check_backend_spk():
     assert np.isclose(out[0], arr[0]).all(); print("test case 13 passed")
     assert out.shape[0] == len(arr); print("test case 14 passed")
 
-    # arr = load(os.path.join(file_path, 'spks.pkl'))
-    # out = cast_backend_spk(arr)
-    # assert np.isclose(out[0][0], arr[0][0]/second).all(); print("test case 14 passed")
+    arr
 
 def test_binned_fr():
     print("Testing binned_fr")
@@ -95,11 +100,19 @@ def test_binned_fr():
         #try binned fr_pop
         out = binned_fr_pop(spike_mon, 1)[0]
         assert out.shape == (2,); print("test case 3 passed")
+
+    #make some bins and pass em in
+    bins = load("fig6_state_model_poisson_bins.pkl")
+    spikes = load("fig6_state_model_poisson_fr.pkl")
+    out = binned_fr_pop(spikes,end_time=419+5, popsize=500, bins=bins)[0]
+    assert out.shape == (507,); print("test case 4 passed")
     
     #test case 3: check_backend_spk and binned_fr should handle a a dict items
     spikes = load(os.path.join(file_path, 'demo_spikes_N.joblib'))
     out = [binned_fr(x, 600)[0] for _,x  in spikes.items() if _ < 500]
     assert np.isclose(out[1][1], 0); print("test case 3 passed")
+
+
 
 def test_binned_isi():
     print("Testing binned_isi")
@@ -127,15 +140,15 @@ def test_binned_cv():
     outlv = [elv(i) for i in out[0][1]]
     outcv, outcv2, outlv = np.nan_to_num(outcv), np.nan_to_num(outcv2), np.nan_to_num(outlv)
     assert len(outcv) == len(out[0][1]); print("test case 1 passed")
-    plt.figure()
-    plt.scatter(np.cumsum(isi[0]), isi[0]*1000)
-    plt.yscale('log')
-    plt.twinx()
-    plt.plot(bins, outcv2, label='ecv2')
-    plt.plot(bins, outcv, label='cv')
-    plt.plot(bins, outlv, label='elv')
-    plt.legend()
-    plt.show()
+    # plt.figure()
+    # plt.scatter(np.cumsum(isi[0]), isi[0]*1000)
+    # plt.yscale('log')
+    # plt.twinx()
+    # plt.plot(bins, outcv2, label='ecv2')
+    # plt.plot(bins, outcv, label='cv')
+    # plt.plot(bins, outlv, label='elv')
+    # plt.legend()
+    # plt.show()
         
 
 def test_misc():
@@ -155,6 +168,26 @@ def test_rolling_window():
     plt.plot(x, y)
     plt.pause(0.1)
 
+def test_bin_signal():
+    #test case 3: on real data
+    dict_isis = load(os.path.join(file_path, 'test_isis.joblib'))
+    isi, bins = dict_isis['isis'], dict_isis['bins']
+    _, out = bin_signal(np.cumsum(isi), isi, bins=bins, bin_func=None, lags=2)
+    #assert isi.shape[0] == expected_shape; print("test case 3 passed")
+    x = np.linspace(0, 10, 1000)
+    y = np.sin(x)
+    bins = np.arange(0, 10, 1)
+    #test case 1: bin_signal should return the correct shape
+    bins, out = bin_signal(x, y, bins=bins, bin_func=np.mean)
+    assert out.shape == (10,); print("test case 1 passed")
+    
+
+    lags = 2
+    _, out_with_lags = bin_signal(x, y, bins=bins, bin_func=np.mean, lags=lags)
+    assert out_with_lags.shape == (10,); print("test case 2 passed")
+
+
+
 def test_nx_func():
     print("Testing nx_func")
     #load the connmatrix
@@ -166,6 +199,8 @@ def test_nx_func():
 
 
 if __name__ == '__main__':
+    test_binned_fr()
+    test_bin_signal()
     test_check_backend_spk()
     test_rolling_window()
     test_misc()
@@ -173,4 +208,4 @@ if __name__ == '__main__':
     test_binned_isi()
     #test_nx_func()
     
-    test_binned_fr()
+    

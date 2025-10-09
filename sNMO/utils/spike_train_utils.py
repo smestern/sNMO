@@ -25,11 +25,16 @@ def process_spike_train(st):
     elif isinstance(st, SpikeTrain):
         return np.array(st)
     elif isinstance(st, SpikeMonitor):
-        return [st.spike_trains()[x] / second for x in st.spike_trains().keys()]
+        spike_trains_ = st.spike_trains()
+        return [spike_trains_[x] / second for x in spike_trains_.keys()]
     elif isinstance(st, dict):
         return [process_spike_train(v) for k, v in st.items()]
+    elif isinstance(st, list):
+        return [process_spike_train(x) for x in st]
+    elif isinstance(st, np.ndarray):
+        return st
     else:
-        return np.array(st)
+        return st
 
 def cast_backend_spk(spike_trains):
     """
@@ -212,16 +217,27 @@ def tonic_hist(isi):
     intra_burst = intra_burst / intra_burst.sum()
     return intra_burst, pre_burst
 
-def binary_spike_train(TIME, bin_size=5, end=None, binary=True):
-    '''Converts Time array into binary spike train
-    all units should be in ms'''
+#% BINNED SPIKE TRAIN UTILS %#
+
+def binary_spike_train(TIME, binsize=5, bins=None, end=None, binary=True):
+    """ Returns a binary spike train of the given spike times. For mulitple spikes in a bin, the default is to set to 1, but can be changed to count the number of spikes (binary=False).
+    takes:
+        TIME: list of of spike times (in seconds)
+        binsize: the size of the bins (in seconds)
+        end: the end time of the simulation (in seconds)
+        bins: the bins to use for the histogram
+        binary: whether to return a binary spike train or a count of spikes
+    returns:
+        hist: the binary spike train
+    """
     if end is None:
-        end = TIME[-1] + bin_size
-    bins = np.arange(0, end, bin_size)
+        end = TIME[-1] + binsize
+    if bins is None:
+        bins = np.arange(0, end, binsize)
     hist,_ = np.histogram(TIME, bins)
     if binary:
         hist[hist>1] = 1
-    return hist
+    return hist, bins
 
 def binned_fr(spike_times, end_time, binsize=0.5, bins=None):
     """ Returns the binned firing rate of a single neuron. Spike times can either be a list of spike times or a list of spike trains.
@@ -270,7 +286,7 @@ def binned_fr(spike_times, end_time, binsize=0.5, bins=None):
     return binned_isi_hz, bins
 
 
-def binned_fr_pop(spike_times, end_time, popsize=None, binsize=0.5):
+def binned_fr_pop(spike_times, end_time, popsize=None, bins=None, binsize=0.5):
     """ Returns the binned firing rate of a population of neurons. Spike times can either be a list of spike times or a list of spike trains.
     takes:
         spike_times: list of spike times or list of spike trains (in seconds)
@@ -285,8 +301,12 @@ def binned_fr_pop(spike_times, end_time, popsize=None, binsize=0.5):
     if popsize is None:
         popsize = len(spike_times)
     binned_isi_hz = []
-    bins = np.arange(0, end_time, binsize)
-    bins_right = np.arange(binsize,end_time + binsize, binsize)
+    if bins is None:
+        bins = np.arange(0, end_time, binsize)
+        bins_right = np.arange(binsize,end_time + binsize, binsize)
+    if bins is not None:
+        binsize = bins[1] - bins[0]
+        bins_right = bins + binsize
     for x, x_r in zip(bins, bins_right):
         temp_isi_array = []
         for u in np.arange(popsize):
@@ -416,29 +436,73 @@ def filter_tonic(isi, sil=25, burst=8, intraburst=50):
     non_tonic = isi[labeled_isi==0]
     return labeled_isi, tonic_spikes, non_tonic
 
+
+
+STATE_DICT = {
+    0: 'unclassified',
+    1: 'tonic',
+    2: 'intraburst',
+    3: 'burst',}
+
+STATE_DICT_NEW = {
+    0: 'quiet',
+    1: 'tonic',
+    2: 'mix',
+    3: 'burst',}
+
+def state_to_str(state, Label_Dict=STATE_DICT_NEW):
+    """
+    Converts the state to a string.
+    takes:
+        state: the state to convert
+    returns:
+        state_str: the string of the state
+    """
+    if isinstance(state, int):
+        return Label_Dict[state]
+    elif isinstance(state, np.ndarray):
+        return [Label_Dict[x] for x in state]
+    else:
+        raise Exception("State must be an int or numpy array")
+    
+def state_to_int(state, Label_Dict=STATE_DICT_NEW):
+    """
+    Converts the state to an int.
+    takes:
+        state: the state to convert
+    returns:
+        state_int: the int of the state
+    """
+    if isinstance(state, str):
+        return list(Label_Dict.keys())[list(Label_Dict.values()).index(state)]
+    elif isinstance(state, np.ndarray):
+        return [list(Label_Dict.keys())[list(Label_Dict.values()).index(x)] for x in state]
+    else:
+        raise Exception("State must be a string or numpy array")
+
 def compute_states(isi, sil=25, burst=8, intraburst=25, tonic_state_thres = 2, burst_state_thres = 0.05,
-                bins=None, binwidth=3000, rolling_mean=True, binary=True, rm_kwargs={'window_n': 3, 'padding': np.nanmean}):
+                bins=None, binwidth=3000, rolling_mean=True, binary=True, bin_signal_kwargs={'bin_func':np.sum, "lags": 1*1000}, rm_kwargs={'window_n': 3, 'padding': np.nanmean}):
     """
     Computes the states of the ISI array, using the filter_bursts and filter_tonic functions. Returns the "states" in the context of the Ichiyama
-    et al 2021. and Mestern et al. 2023 (in prep) papers. The states are: tonic, burst, intraburst, and unclassified. The states are computed using the
+    et al 2021. and Mestern et al. 2025 (in prep) papers. The states are: tonic, burst, intraburst, and unclassified. The states are computed using the
     filter_bursts and filter_tonic functions. The states are then binned using the bin_signal function. The bins are by default 3000 ms, but can be
     changed. The binning is done using a rolling mean, but this can be changed.
     takes:
-        isi: the isi array in ms (1D array of [n_spikes])
-        sil: the silence time (ms)
-        burst: the burst time (ms)
-        intraburst: the intraburst time (ms)
-        tonic_state_thres: the threshold for the tonic state
-        burst_state_thres: the threshold for the burst state
-        bins: the bins to bin the signal into (1D array of [n_bins]) in ms
-        binwidth: the width of the bins in (ms)
-        rolling_mean: whether to use a rolling mean or not
-        binary: whether to return a binary labeled isi array or not
-        rm_kwargs: kwargs for the rolling mean function
+        isi: the isi array in ms (1D array of [n_spikes])  
+        sil: the silence time (ms)  
+        burst: the burst time (ms)  
+        intraburst: the intraburst time (ms)  
+        tonic_state_thres: the threshold for the tonic state.  
+        burst_state_thres: the threshold for the burst state  
+        bins: the bins to bin the signal into (1D array of [n_bins]) in ms  
+        binwidth: the width of the bins in (ms)  
+        rolling_mean: whether to use a rolling mean or not  
+        binary: whether to return a binary labeled isi array or not  
+        rm_kwargs: kwargs for the rolling mean function  
     returns:
         binned_states: the binned labels (1D array of [n_bins]), 0 is unclassified, 1 is tonic, 2 is intraburst, 3 is burst
-        binned_burst: the binned burst signal (1D array of [n_bins])
-        binned_tonic: the binned tonic signal (1D array of [n_bins])
+        binned_burst: the binned burst signal (1D array of [n_bins])  
+        binned_tonic: the binned tonic signal (1D array of [n_bins])  
 
     """
     if bins is None:
@@ -450,8 +514,8 @@ def compute_states(isi, sil=25, burst=8, intraburst=25, tonic_state_thres = 2, b
     #filter the bursts and tonic spikes
     labelb, bursts, non_bursts = filter_bursts(isi, burst=burst, sil=sil, intraburst=intraburst, binary=True, only_initial=True)
     labelt, tonic, non_tonic = filter_tonic(isi, sil=sil, intraburst=intraburst,)
-    _, binned_burst = bin_signal(np.cumsum(isi), labelb, bins=bins, bin_func=np.sum)
-    _, binned_tonic = bin_signal(np.cumsum(isi), labelt, bins=bins, bin_func=np.sum)
+    _, binned_burst = bin_signal(np.cumsum(isi), labelb, bins=bins, **bin_signal_kwargs)
+    _, binned_tonic = bin_signal(np.cumsum(isi), labelt, bins=bins, **bin_signal_kwargs)
 
     #transform into a rate
     binned_burst = binned_burst / (binwidth /1000) #convert to rate
@@ -533,14 +597,31 @@ def rolling_window(X, Y, window_n, padding='same'):
     return X, Y_.T
 
 
-def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same'):
+def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same', lags=None):
     """
     Bin signal.
     """
     if bins is None:
         bins = np.arange(np.min(X), np.max(X)+0.1, 0.1)
+        _bins = np.copy(bins)
     else:
-        bins = bins
+        _bins = np.copy(bins)
+
+    #handle lags
+    if lags is not None:
+        #create a new array of bins
+        new_bins = []
+        for i, x in enumerate(bins[:-1]):
+            new_bins.append([bins[i]-lags, bins[i+1]+lags])
+        new_bins.append([bins[-1]-lags, bins[-1]+lags])    
+        bins = np.array(new_bins)
+    else:
+        new_bins = []
+        for i, x in enumerate(bins[:-1]):
+            new_bins.append([x, bins[i+1]])
+        new_bins.append([bins[-1], bins[-1]+(bins[-1]-bins[-2])])
+        bins = np.array(new_bins)
+
 
     if padding is not None and bin_func is np.nanmean:
         #pad y with padding function if 
@@ -550,22 +631,23 @@ def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same'):
 
     if bin_func is not None:
         Y_ = np.zeros(len(bins))
-        for i in np.arange(len(bins)-1):
-            Y_[i] = bin_func(Y[(X > bins[i]) & (X <= bins[i+1])])
-        #fill the last bin
-        Y_[-1] = bin_func(Y[X > bins[-1]])
+        for i in np.arange(len(bins)):
+            Y_[i] = bin_func(Y[(X > bins[i,0]) & (X <= bins[i,1])])
+        
         Y_ = np.nan_to_num(Y_)
         
     else:
         #no bin function, just return the values in each bin
         Y_ = [[] for x in bins]
-        for i in np.arange(len(bins)-1):
-            Y_[i] = Y[(X > bins[i]) & (X <= bins[i+1])]
+        for i in np.arange(len(bins)):
+            Y_[i] = Y[(X > bins[i, 0]) & (X <= bins[i, 1])]
         #force the bins into a numpy array?
         #fill the last bin
-        Y_[-1] = Y[X > bins[-1]]
+        
     
-    return bins, Y_
+    return _bins, Y_
+
+
 
 def bin_ISI_backfill(X, Y, bins=None, bin_func=np.nanmean, padding='same'):
     """
@@ -678,16 +760,16 @@ def plot_patterns(spikes, unit_idx=1, n=500, rand_num=500, figsize=(25,5), fig_n
     """Plots the ISI patterns for a given unit. As presented in Ichiyama et al. 2021
      If n is greater than 1, then it will plot n random units, if random is set to false, then it will plot the first n units
     takes:
-        spikes: the spike trains to plot (in seconds)
-        unit_idx: the unit to plot
-        n: the number of units to plot
-        rand_num: the number of spikes to plot
-        figsize: the figure size
-        fig_num: the figure number
-        colour: whether to colour the spikes or not
-        random: whether to plot random units or not
+        spikes: the spike trains to plot (in seconds)  
+        unit_idx: the unit to plot  
+        n: the number of units to plot  
+        rand_num: the number of spikes to plot  
+        figsize: the figure size  
+        fig_num: the figure number  
+        colour: whether to colour the spikes or not  
+        random: whether to plot random units or not  
     returns:
-        fig: the figure object
+        fig: the figure object  
     """
     spikes = cast_backend_spk(spikes)
     fig = plt.figure(fig_num,  figsize=figsize )
@@ -853,6 +935,33 @@ def elvr(isi, r=5*pq.ms):
             lv_ = np.nan
     return lv_
 
+def pcv2(isi):
+    """
+        Calculates the pointwise CV2 of the ISI
+        takes:
+            isi: the isi array in ms
+        returns:
+        """
+    
+    def _inner_cv2(a):
+        numer = 2*np.abs(a[1:] - a[:-1])
+        denom = a[1:] + a[:-1]
+        return numer/denom
+
+    isi = cast_backend_spk(isi)
+    pcv2_ = []
+    if len(np.array(isi, dtype=object).shape) > 1:
+        for i in isi:
+            if _checklen(isi):
+                pcv2_.append(_inner_cv2(isi*pq.ms))
+            else:
+                pcv2_.append(np.nan)
+    else:
+        if _checklen(isi):
+            pcv2_ = _inner_cv2(isi*pq.ms)
+        else:
+            pcv2_ = np.nan
+    return pcv2_
 
 
 #% Distance functions %#
