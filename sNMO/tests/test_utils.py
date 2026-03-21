@@ -1,6 +1,6 @@
 import matplotlib.pyplot as plt
 from sNMO.utils.spike_train_utils import cast_backend_spk, binned_fr, binned_fr_pop, \
-build_networkx_graph, build_isi_from_spike_train, bin_signal, ecv2, cv, elv, rolling_window
+build_networkx_graph, build_isi_from_spike_train, bin_signal, ecv2, cv, elv, rolling_window, pcv2
 import numpy as np
 from brian2.units import second, ms
 from brian2 import SpikeGeneratorGroup, SpikeMonitor, Network
@@ -102,9 +102,14 @@ def test_binned_fr():
         assert out.shape == (2,); print("test case 3 passed")
 
     #make some bins and pass em in
-    bins = load("fig6_state_model_poisson_bins.pkl")
-    spikes = load("fig6_state_model_poisson_fr.pkl")
-    out = binned_fr_pop(spikes,end_time=419+5, popsize=500, bins=bins)[0]
+    spike_trains = load(os.path.join(file_path, 'fig6_state_model_netres.pkl'))
+    bins = np.arange(0, 205, 5)*1000
+    for _, x in spike_trains.items():
+        unit = np.diff(x)/second * 1000
+        if len(unit) < 2:
+            unit = np.array([1,1])
+        pointwise_cv2 = pcv2(unit)
+        _, binned_cv2 = bin_signal(np.cumsum(unit)[1:], pointwise_cv2, bins=bins, bin_func=None)
     assert out.shape == (507,); print("test case 4 passed")
     
     #test case 3: check_backend_spk and binned_fr should handle a a dict items
