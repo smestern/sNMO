@@ -11,28 +11,39 @@ from pickle import load as pkl_load
 import nevergrad as ng
 import nevergrad.common.typing as tp
 import pandas as pd
-import torch
 from brian2 import *
 from joblib import dump, load
-from sbi import utils as sbutils
-from sbi import analysis
-from sbi.inference import (SNPE,prepare_for_sbi)
-from sbi.inference.base import infer
 from skopt import Optimizer, space
 from joblib import Parallel, delayed
 
 from ..utils import *
 import time
+
+# --- Optional: SBI + torch ---
 try:
+    import torch
+    from sbi import utils as sbutils
+    from sbi import analysis
+    from sbi.inference import (SNPE, prepare_for_sbi)
+    from sbi.inference.base import infer
+    sbi_loaded = True
+    default_dtype = torch.float32
+except ImportError:
+    logging.warning("SBI/torch not installed. Install with: pip install sNMO[sbi]")
+    sbi_loaded = False
+    default_dtype = None
+
+# --- Optional: Ax ---
+try:
+    import torch
     from ax import *
     from ax.service.ax_client import AxClient
     from ax.modelbridge.generation_strategy import GenerationStrategy, GenerationStep
     from ax.modelbridge.registry import Models
     ax_loaded = True
-except:
-    logging.warning("Ax not installed, Ax optimizer unavailible")
+except ImportError:
+    logging.warning("Ax not installed. Install with: pip install sNMO[ax]")
     ax_loaded = False
-default_dtype = torch.float32
 
 TBPSAwithHam = ng.optimizers.Chaining([ng.optimizers.ScrHammersleySearch, ng.optimizers.NaiveTBPSA], ["num_workers"])
 DEwithHam = ng.optimizers.Chaining([ng.optimizers.ScrHammersleySearch, ng.optimizers.TwoPointsDE], ["num_workers"])
@@ -49,8 +60,12 @@ def snmOptimizer(params_dict, batch_size, rounds, parallel_jobs=1, backend='ng',
     elif backend == 'skopt':
             return SKopt_optimizer(params_dict.copy(), batch_size, rounds, parallel_jobs=parallel_jobs)
     elif backend == 'sbi':
-            return SBI_optimizer(params_dict.copy(), batch_size, rounds, parallel_jobs=parallel_jobs **sbi_kwargs)
+            if not sbi_loaded:
+                raise ImportError("SBI backend requires sbi and torch. Install with: pip install sNMO[sbi]")
+            return SBI_optimizer(params_dict.copy(), batch_size, rounds, parallel_jobs=parallel_jobs, **sbi_kwargs)
     elif backend == 'ax':
+            if not ax_loaded:
+                raise ImportError("Ax backend requires ax-platform. Install with: pip install sNMO[ax]")
             return Ax_optimizer(params_dict.copy(), batch_size, rounds, parallel_jobs=parallel_jobs)
             
 class snMOptimizer():
@@ -178,7 +193,11 @@ class SKopt_optimizer(snMOptimizer):
             param_dict[label] = value
         return param_dict
 
-class SBI_optimizer(snMOptimizer):
+if not sbi_loaded:
+    # Provide a stub so references don't break at import time
+    SBI_optimizer = None
+else:
+  class SBI_optimizer(snMOptimizer):
     """ 
     """
     def __init__(self, params_dict, batch_size, rounds, x_obs=None, n_initial_sim=1000, prefit_posterior=None, sample_conditional=None, parallel_jobs=1):

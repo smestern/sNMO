@@ -7,14 +7,19 @@ from loadNWB import *
 import pandas as pd
 import numpy as np
 from snm_fit import load_data_and_model
-import torch
 from pickle import dump, load
-from sbi import utils as utils
-from sbi import analysis
-from sbi.inference import SNPE, prepare_for_sbi, simulate_for_sbi
-from sbi.inference.base import infer
 import json
 from optimizer import snmOptimizer
+
+try:
+    import torch
+    from sbi import utils as utils
+    from sbi import analysis
+    from sbi.inference import SNPE, prepare_for_sbi, simulate_for_sbi
+    from sbi.inference.base import infer
+    sbi_loaded = True
+except ImportError:
+    sbi_loaded = False
 
 with open('optimizer_settings.json') as f:
         optimizer_settings = json.load(f)
@@ -25,6 +30,8 @@ def generate_posterior(tag='', load_prev=True, ):
     Here we use the SBI optimizer to generate the posterior.
  
     '''
+    if not sbi_loaded:
+        raise ImportError("generate_posterior requires sbi and torch. Install with: pip install sNMO[sbi]")
     print("== Loading Data ==")
     file_dir = os.path.dirname(os.path.realpath(__file__))
     default_dtype = torch.float32

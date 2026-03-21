@@ -20,13 +20,18 @@ from pickle import dump, load
 from functools import partial
 
 import pandas as pd
-import torch
 from brian2 import *
 from joblib import dump, load
-from sbi import utils as utils
-from sbi.inference import SNPE, prepare_for_sbi
-from sbi.inference.base import infer
 from scipy import stats
+
+try:
+    import torch
+    from sbi import utils as sbi_utils
+    from sbi.inference import SNPE, prepare_for_sbi
+    from sbi.inference.base import infer
+    sbi_loaded = True
+except ImportError:
+    sbi_loaded = False
 
 from b2_model.brian2_model import brian2_model
 from optimizer import snmOptimizer
@@ -38,7 +43,7 @@ warnings.filterwarnings("ignore")
 #to allow parallel processing
 prefs.codegen.target = 'cython'  # weave is not multiprocess-safe!
 prefs.codegen.runtime.cython.multiprocess_safe = False
-default_dtype = torch.float32
+default_dtype = torch.float32 if sbi_loaded else None
 
 # === Global Settings ===
 DEFAULT_Optimizer = partial(snmOptimizer, backend='ng')

@@ -1,19 +1,30 @@
+# NOTE: pyproject.toml is the source of truth for dependencies.
+# This file is kept for convenience (pip install -r requirements.txt).
+# For optional extras use: pip install -e ".[sbi]" or pip install -e ".[ax]"
+
+# --- core ---
 Brian2>=2.5.4
 elephant>=1.0.0
-joblib==1.2.0
-matplotlib==3.7.2
-neo==0.13.0 
-networkx==3.1
-nevergrad==1.0.0
-bayesian-optimization==1.4.1
-pandas==2.0.3
+joblib>=1.2.0
+matplotlib>=3.7.2
+neo>=0.13.0
+networkx>=3.1
+nevergrad>=1.0.0
+numpy
+pandas>=2.0.3
 POT>=0.9.3
 pyabf
-sbi==0.21.0
-scikit_optimize==0.9.0
-scipy>=1.11.1
-torch==2.1.0
 pynwb
-#ideally we would like to included ipfx here but it has some errors installing in a fresh environment
-# so run the following command to install it manually
+scikit-optimize>=0.9.0
+scipy>=1.11.1
+
+# --- optional: sbi (pip install sNMO[sbi]) ---
+# sbi>=0.21.0
+# torch>=2.1.0
+
+# --- optional: ax  (pip install sNMO[ax]) ---
+# ax-platform
+# torch>=2.1.0
+
+# ipfx has install issues in a fresh environment
 # pip install ipfx --no-deps

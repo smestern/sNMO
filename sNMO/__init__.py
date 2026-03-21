@@ -1,3 +1,5 @@
+__version__ = "0.2"
+
 from . import error
 from . import optimizer
 from . import b2_model
