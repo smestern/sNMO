@@ -1,12 +1,12 @@
 # sNMO : single neuron model optimzier (SNMO) (and network fitting)
 
-This project features several methods for fitting single neuron traces recorded during whole-cell patch clamp recordings. The primary focus is fitting square pulse sweeping stimualtion recordings. This project is focused/built for the neuronex-wm research group  
+This project features several methods for fitting single neuron traces recorded during whole-cell patch clamp recordings. The primary focus is fitting square pulse sweeping stimulation recordings. This project is focused/built for the neuronex-wm research group  
 
 The actual package wraps several optimizers:  
 -Nevergrad  
 -SBI [https://www.mackelab.org/sbi/](https://www.mackelab.org/sbi/)  
--Ax  
--Scikit-optimize  
+-Ax (deprecated)
+-Scikit-optimize (deprecated)
 
 both sbi and nevergrad are recommended for models with wide / large parameter spaces.
 

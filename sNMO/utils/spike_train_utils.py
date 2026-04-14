@@ -195,7 +195,7 @@ def prob_burst_per_isi(isi, bins=np.logspace(0,5), min_isi=3):
         bins: the bins to use for the isi
         min_isi: the minimum isi to use for the probability
     returns:
-        results: the probability of a burst occuring after each isi
+        results: the probability of a burst occurring after each isi
     """
     results = np.zeros(len(bins))
     labeled_isi, bursts, interburst = filter_bursts(isi, sil=min_isi, label_sil=False) # here we want to be unfiltered, so we set the threshold to min_isi
@@ -219,22 +219,46 @@ def tonic_hist(isi):
 
 #% BINNED SPIKE TRAIN UTILS %#
 
+def _bin_counts(spike_times, bins, binsize):
+    """Core binning helper. Counts spikes per bin using [left, right) convention.
+
+    np.histogram makes the *last* bin inclusive on both sides [left, right].
+    To enforce strict [left, right) for every bin, we append a sentinel edge
+    beyond the real last bin. The sentinel bin is discarded.
+
+    takes:
+        spike_times: 1D array of spike times
+        bins: 1D array of left-edge bin positions
+        binsize: width of each bin (same units as spike_times and bins)
+    returns:
+        counts: 1D integer array of spike counts per bin, length == len(bins)
+    """
+    # N+1 real edges, then a sentinel edge so the "real" last bin is not
+    # terminal and np.histogram treats it as [left, right) like all others.
+    last_edge = bins[-1] + binsize
+    sentinel = last_edge + binsize  # value doesn't matter, just needs to be > last_edge
+    edges = np.append(bins, [last_edge, sentinel])
+    counts, _ = np.histogram(spike_times, bins=edges)
+    return counts[:-1]  # drop sentinel bin
+
 def binary_spike_train(TIME, binsize=5, bins=None, end=None, binary=True):
     """ Returns a binary spike train of the given spike times. For mulitple spikes in a bin, the default is to set to 1, but can be changed to count the number of spikes (binary=False).
+    Bins are treated as histogram edges (N edges -> N-1 counts), using [left, right) convention via np.histogram.
     takes:
         TIME: list of of spike times (in seconds)
         binsize: the size of the bins (in seconds)
         end: the end time of the simulation (in seconds)
-        bins: the bins to use for the histogram
+        bins: the bins to use for the histogram (edge array, not left-edges)
         binary: whether to return a binary spike train or a count of spikes
     returns:
-        hist: the binary spike train
+        hist: the binary spike train (length len(bins)-1)
+        bins: the bin edges used
     """
     if end is None:
         end = TIME[-1] + binsize
     if bins is None:
         bins = np.arange(0, end, binsize)
-    hist,_ = np.histogram(TIME, bins)
+    hist, _ = np.histogram(TIME, bins)
     if binary:
         hist[hist>1] = 1
     return hist, bins
@@ -251,29 +275,23 @@ def binned_fr(spike_times, end_time, binsize=0.5, bins=None):
     """
     if bins is None:
         bins = np.arange(0, end_time, binsize)
-    if bins is not None:
+    else:
         binsize = bins[1] - bins[0]
-    bins_right = np.arange(binsize,end_time + binsize, binsize)
     #cast the backend
     spike_times = cast_backend_spk(spike_times)
 
     #inner loop for the binned firing rate
     def _inner_bin_loop(inner_spike):
-        inner_binned_isi_hz = []  
-        for x, x_r in zip(bins, bins_right):
-            filtered_isi = inner_spike[np.logical_and(inner_spike>=x, inner_spike<x_r)]
-            inner_binned_isi_hz.append((len(filtered_isi)/(binsize)))
-        return np.hstack(inner_binned_isi_hz)
+        counts = _bin_counts(np.asarray(inner_spike), bins, binsize)
+        return counts / binsize
 
     #try to figure out if spike_times is a list of spike trains or a single neuron list of spike times
     if len(spike_times) > 1:
         #check the inner shape
         if np.isscalar(spike_times[0]):
             #this is a list of spike times from a single neuron (probably)
-            #logging.debug("binned_fr is being called on a list of spike times")
             binned_isi_hz = _inner_bin_loop(spike_times)
         elif isinstance(spike_times[0], np.ndarray): #probably a list of spike trains
-            #print("binned_fr is being called on a list of spike trains, did you mean to call binned_fr_pop?")
             binned_isi_hz = [_inner_bin_loop(x) for x in spike_times]
             #vstack the binned_isi_hz
             binned_isi_hz = np.vstack(binned_isi_hz)
@@ -287,34 +305,34 @@ def binned_fr(spike_times, end_time, binsize=0.5, bins=None):
 
 
 def binned_fr_pop(spike_times, end_time, popsize=None, bins=None, binsize=0.5):
-    """ Returns the binned firing rate of a population of neurons. Spike times can either be a list of spike times or a list of spike trains.
+    """ Returns the binned firing rate of a population of neurons. Computes per-unit
+    firing rate via binned_fr then averages across units.
     takes:
         spike_times: list of spike times or list of spike trains (in seconds)
         end_time: the end time of the simulation (in seconds)
-        popsize: the number of neurons in the population (default 500)
+        popsize: the number of neurons in the population (default: all units)
         binsize: the size of the bins (in seconds)
     returns:
-        binned_isi_hz: the binned firing rate of the population
+        binned_isi_hz: the mean binned firing rate across the population
         bins: the bins used for the binned firing rate
     """
     spike_times = cast_backend_spk(spike_times)
     if popsize is None:
         popsize = len(spike_times)
-    binned_isi_hz = []
     if bins is None:
         bins = np.arange(0, end_time, binsize)
-        bins_right = np.arange(binsize,end_time + binsize, binsize)
-    if bins is not None:
+    else:
         binsize = bins[1] - bins[0]
-        bins_right = bins + binsize
-    for x, x_r in zip(bins, bins_right):
-        temp_isi_array = []
-        for u in np.arange(popsize):
-            temp_isi = spike_times[u]
-            filtered_isi = temp_isi[np.logical_and(temp_isi>=x, temp_isi<x_r)]
-            temp_isi_array.append((len(filtered_isi)/(binsize)))
-        binned_isi_hz.append(np.nanmean(temp_isi_array))
-    return np.hstack(binned_isi_hz), bins
+    # Compute per-unit FR using the shared _bin_counts path.
+    # NOTE: silent neurons (no spikes) contribute FR=0 to the population mean.
+    per_unit = np.zeros((popsize, len(bins)))
+    for u in range(popsize):
+        unit_spikes = np.asarray(spike_times[u])
+        if len(unit_spikes) == 0:
+            continue
+        per_unit[u] = _bin_counts(unit_spikes, bins, binsize) / binsize
+    binned_isi_hz = np.nanmean(per_unit, axis=0)
+    return binned_isi_hz, bins
 
 def equal_ar_size_from_list(isi_list, padding=np.nan):
     """ Takes an array of arrays, and pads them to be the same size. This is used for the joint-ISI plots.
@@ -574,6 +592,8 @@ def rolling_padding(arr, window_n, padding=np.nanmean):
             padding = np.nanmedian(arr)
         elif padding == 'same':
             padding = arr[-window_n] if len(arr) > window_n else np.nan
+        elif padding == 'edge':
+            padding = arr[-1] if len(arr) > 0 else np.nan
         else:
             padding = np.nan
     return padding
@@ -598,8 +618,25 @@ def rolling_window(X, Y, window_n, padding='same'):
 
 
 def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same', lags=None):
-    """
-    Bin signal.
+    """Bin a signal Y sampled at positions X into discrete bins.
+
+    Bins are specified as left-edges; each bin spans [left, right). The output
+    has len(bins) values — one per left-edge. The last bin is synthesized as
+    [bins[-1], bins[-1] + dt) where dt = bins[-1] - bins[-2].
+
+    takes:
+        X: 1D array of sample positions (same units as bins)
+        Y: 1D array of signal values corresponding to X
+        bins: 1D array of left-edge bin positions (default: auto from X range)
+        bin_func: aggregation function per bin (e.g. np.sum, np.nanmean).
+                  If None, returns raw Y values per bin as a list of arrays.
+        padding: edge-padding strategy ('same', callable, or scalar). Only
+                 applied when bin_func is np.nanmean.
+        lags: if not None, each bin is expanded by +/- lags, creating
+              overlapping windows. Default None (no overlap).
+    returns:
+        bins: the original left-edge bin array (unmodified)
+        Y_: binned values — 1D array if bin_func is set, else list of arrays
     """
     if bins is None:
         bins = np.arange(np.min(X), np.max(X)+0.1, 0.1)
@@ -626,13 +663,14 @@ def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same', lags=None):
     if padding is not None and bin_func is np.nanmean:
         #pad y with padding function if 
         pad_val = rolling_padding(Y, 3, padding)
-        Y = np.hstack((np.full(bins.shape, pad_val), Y, np.full(bins.shape, pad_val)))
-        X = np.hstack((np.full(bins.shape, bins[0]-(1e-12)), X, np.full(bins.shape, bins[-1])))
+        n_pad = len(bins)
+        Y = np.hstack((np.full(n_pad, pad_val), Y, np.full(n_pad, pad_val)))
+        X = np.hstack((np.full(n_pad, bins[0, 0] - 1e-12), X, np.full(n_pad, bins[-1, 0])))
 
     if bin_func is not None:
         Y_ = np.zeros(len(bins))
         for i in np.arange(len(bins)):
-            Y_[i] = bin_func(Y[(X > bins[i,0]) & (X <= bins[i,1])])
+            Y_[i] = bin_func(Y[(X >= bins[i,0]) & (X < bins[i,1])])
         
         Y_ = np.nan_to_num(Y_)
         
@@ -640,7 +678,7 @@ def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same', lags=None):
         #no bin function, just return the values in each bin
         Y_ = [[] for x in bins]
         for i in np.arange(len(bins)):
-            Y_[i] = Y[(X > bins[i, 0]) & (X <= bins[i, 1])]
+            Y_[i] = Y[(X >= bins[i, 0]) & (X < bins[i, 1])]
         #force the bins into a numpy array?
         #fill the last bin
         
@@ -650,8 +688,9 @@ def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same', lags=None):
 
 
 def bin_ISI_backfill(X, Y, bins=None, bin_func=np.nanmean, padding='same'):
-    """
-    Similar to the bin signal function, but backfills the data for instances where the data is missing.
+    """Similar to bin_signal, but backfills missing bins with the previous bin's value.
+
+    .. deprecated:: Use bin_signal instead. This function is unused and may be removed.
     """
     if bins is None:
         bins = np.arange(np.min(X), np.max(X)+0.1, 0.1)
@@ -665,17 +704,17 @@ def bin_ISI_backfill(X, Y, bins=None, bin_func=np.nanmean, padding='same'):
     if bin_func is not None:
         Y_ = np.zeros(len(bins))
         for i in np.arange(len(bins)-1):
-            bin_data = bin_func(Y[(X > bins[i]) & (X <= bins[i+1])])
+            bin_data = bin_func(Y[(X >= bins[i]) & (X < bins[i+1])])
             if np.isnan(bin_data):
                 bin_data = Y_[i-1]
             Y_[i] = bin_data
         #fill the last bin
-        Y_[-1] = bin_func(Y[X > bins[-1]])
+        Y_[-1] = bin_func(Y[X >= bins[-1]])
         #Y_ = np.nan_to_num(Y_)
     if bin_func is None:
         Y_ = [[] for x in bins]
         for i in np.arange(len(bins)-1):
-            bin_data = Y[(X > bins[i]) & (X <= bins[i+1])]
+            bin_data = Y[(X >= bins[i]) & (X < bins[i+1])]
             if len(bin_data) == 0:
                 if np.isscalar(Y_[i-1])==False:
                     bin_data = Y_[i-1]
@@ -683,7 +722,7 @@ def bin_ISI_backfill(X, Y, bins=None, bin_func=np.nanmean, padding='same'):
                     bin_data = Y_[i-1][-1]
             Y_[i] = bin_data
         #fill the last bin
-        Y_[-1] = Y[X > bins[-1]]
+        Y_[-1] = Y[X >= bins[-1]]
     return bins, Y_
 
 

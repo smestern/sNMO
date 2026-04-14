@@ -1,6 +1,7 @@
 import matplotlib.pyplot as plt
 from sNMO.utils.spike_train_utils import cast_backend_spk, binned_fr, binned_fr_pop, \
-build_networkx_graph, build_isi_from_spike_train, bin_signal, ecv2, cv, elv, rolling_window, pcv2
+build_networkx_graph, build_isi_from_spike_train, bin_signal, ecv2, cv, elv, rolling_window, pcv2, \
+_bin_counts, binary_spike_train
 import numpy as np
 from brian2.units import second, ms
 from brian2 import SpikeGeneratorGroup, SpikeMonitor, Network
@@ -110,7 +111,7 @@ def test_binned_fr():
             unit = np.array([1,1])
         pointwise_cv2 = pcv2(unit)
         _, binned_cv2 = bin_signal(np.cumsum(unit)[1:], pointwise_cv2, bins=bins, bin_func=None)
-    assert out.shape == (507,); print("test case 4 passed")
+    assert len(binned_cv2) == len(bins); print("test case 4 passed")
     
     #test case 3: check_backend_spk and binned_fr should handle a a dict items
     spikes = load(os.path.join(file_path, 'demo_spikes_N.joblib'))
@@ -211,6 +212,157 @@ if __name__ == '__main__':
     test_misc()
     test_binned_cv()
     test_binned_isi()
+    test_bin_boundary_consistency()
+    test_binned_fr_pop_matches_binned_fr()
+    test_bin_signal_padding_boundary()
+    test_bin_signal_lags_boundary()
     #test_nx_func()
     
-    
+
+def test_bin_boundary_consistency():
+    """A spike landing exactly on a bin edge should be assigned to the same bin
+    by _bin_counts, binned_fr, bin_signal, and binary_spike_train."""
+    print("Testing bin_boundary_consistency")
+
+    # Spike at exactly t=5.0, with bins [0, 5, 10, 15]
+    spike_times = np.array([5.0])
+    bins_left = np.array([0.0, 5.0, 10.0, 15.0])
+    binsize = 5.0
+
+    # _bin_counts: [left, right) — spike at 5.0 should land in bin index 1 ([5, 10))
+    counts = _bin_counts(spike_times, bins_left, binsize)
+    assert counts[1] == 1 and counts[0] == 0, f"_bin_counts boundary failed: {counts}"
+    print("  _bin_counts: passed")
+
+    # binned_fr: same convention — spike at 5.0s, bins in seconds
+    fr, _ = binned_fr(spike_times, end_time=20.0, bins=bins_left)
+    assert fr[1] > 0 and fr[0] == 0, f"binned_fr boundary failed: {fr}"
+    print("  binned_fr: passed")
+
+    # bin_signal: [left, right) — X position at 5.0 should land in bin 1
+    signal_bins, signal_out = bin_signal(spike_times, np.array([1.0]), bins=bins_left, bin_func=np.sum, padding=None)
+    assert signal_out[1] == 1.0 and signal_out[0] == 0.0, f"bin_signal boundary failed: {signal_out}"
+    print("  bin_signal: passed")
+
+    # binary_spike_train uses np.histogram edge convention: edges [0,5,10,15,20]
+    # spike at 5.0 → bin index 1 ([5, 10))
+    edges = np.array([0.0, 5.0, 10.0, 15.0, 20.0])
+    hist, _ = binary_spike_train(spike_times, bins=edges, binary=False)
+    assert hist[1] == 1 and hist[0] == 0, f"binary_spike_train boundary failed: {hist}"
+    print("  binary_spike_train: passed")
+
+    # Additional: spike at exactly t=0.0 (first bin left edge)
+    spike_at_zero = np.array([0.0])
+    counts_zero = _bin_counts(spike_at_zero, bins_left, binsize)
+    assert counts_zero[0] == 1, f"_bin_counts t=0 failed: {counts_zero}"
+
+    _, sig_zero = bin_signal(spike_at_zero, np.array([1.0]), bins=bins_left, bin_func=np.sum, padding=None)
+    assert sig_zero[0] == 1.0, f"bin_signal t=0 failed: {sig_zero}"
+    print("  boundary at t=0: passed")
+
+    # Spike at exactly the RIGHT edge of the last bin (bins[-1] + binsize = 20.0)
+    # Under strict [left, right), this spike should be EXCLUDED from all bins.
+    spike_at_right_edge = np.array([20.0])
+    counts_right = _bin_counts(spike_at_right_edge, bins_left, binsize)
+    assert counts_right.sum() == 0, \
+        f"_bin_counts: spike at right edge of last bin should be excluded, got: {counts_right}"
+    print("  _bin_counts last-bin right-edge exclusion: passed")
+
+    fr_right, _ = binned_fr(spike_at_right_edge, end_time=25.0, bins=bins_left)
+    assert fr_right[-1] == 0, \
+        f"binned_fr: spike at right edge of last bin should be excluded, got: {fr_right}"
+    print("  binned_fr last-bin right-edge exclusion: passed")
+
+    _, sig_right = bin_signal(spike_at_right_edge, np.array([1.0]), bins=bins_left, bin_func=np.sum, padding=None)
+    assert sig_right[-1] == 0, \
+        f"bin_signal: spike at right edge of last bin should be excluded, got: {sig_right}"
+    print("  bin_signal last-bin right-edge exclusion: passed")
+
+    print("test_bin_boundary_consistency: ALL PASSED")
+
+
+def test_binned_fr_pop_matches_binned_fr():
+    """binned_fr_pop should produce the same result as averaging per-unit binned_fr."""
+    print("Testing binned_fr_pop_matches_binned_fr")
+
+    # Create 5 fake units with known spike times (in seconds)
+    rng = np.random.default_rng(42)
+    spike_trains = [np.sort(rng.uniform(0, 10, size=rng.integers(5, 50))) for _ in range(5)]
+
+    end_time = 10.0
+    binsize = 2.0
+    bins = np.arange(0, end_time, binsize)
+
+    # Compute via binned_fr_pop
+    pop_fr, pop_bins = binned_fr_pop(spike_trains, end_time, popsize=5, bins=bins)
+
+    # Compute via per-unit binned_fr then average
+    per_unit_fr = np.array([binned_fr(st, end_time, bins=bins)[0] for st in spike_trains])
+    manual_pop_fr = np.nanmean(per_unit_fr, axis=0)
+
+    assert np.allclose(pop_fr, manual_pop_fr), \
+        f"binned_fr_pop mismatch:\n  pop: {pop_fr}\n  manual: {manual_pop_fr}"
+    assert np.array_equal(pop_bins, bins)
+    print("test_binned_fr_pop_matches_binned_fr: PASSED")
+
+
+def test_bin_signal_padding_boundary():
+    """Verify that padding='same' doesn't leak padded values into wrong bins at boundaries."""
+    print("Testing bin_signal_padding_boundary")
+
+    # --- Part A: bin assignment at boundary (no padding path) ---
+    X = np.array([10.0])
+    Y = np.array([99.0])
+    bins = np.array([0.0, 5.0, 10.0, 15.0])
+
+    # bin_func=np.sum does NOT trigger padding, so this tests pure bin assignment
+    _, out_nopad = bin_signal(X, Y, bins=bins, bin_func=np.sum, padding=None)
+    # bin 0: [0,5), bin 1: [5,10), bin 2: [10,15), bin 3: [15,20)
+    assert out_nopad[2] == 99.0 and out_nopad[1] == 0.0, f"No-padding boundary failed: {out_nopad}"
+    print("  no-padding boundary: passed")
+
+    # --- Part B: actually exercise the padding path (requires bin_func=np.nanmean) ---
+    # Use multiple data points so the padded edge bins get a meaningful mean
+    X2 = np.array([2.0, 7.0, 12.0])
+    Y2 = np.array([10.0, 20.0, 30.0])
+
+    # With padding='same': padded values should fill edge bins but not leak across
+    _, out_padded = bin_signal(X2, Y2, bins=bins, bin_func=np.nanmean, padding='same')
+    # bin 2 ([10,15)) should contain the value 30.0 (plus padding influence)
+    # bin 1 ([5,10)) should contain 20.0 (plus padding influence)
+    # Key check: padding should NOT shift values between bins
+    assert out_padded[2] >= 20.0, f"Padded bin 2 unexpectedly low: {out_padded}"
+    assert out_padded[0] > 0, f"Edge bin 0 should have padding fill, got: {out_padded}"
+    print("  padding path (nanmean): passed")
+
+    # Without padding, edge bins with no data should be 0 (nan_to_num)
+    _, out_nopad2 = bin_signal(X2, Y2, bins=bins, bin_func=np.nanmean, padding=None)
+    # bin 3 ([15,20)) has no data → nanmean(empty) → nan → nan_to_num → 0
+    assert out_nopad2[3] == 0.0, f"Empty bin without padding should be 0, got: {out_nopad2}"
+    print("  no-padding empty bin: passed")
+
+    print("test_bin_signal_padding_boundary: PASSED")
+
+
+def test_bin_signal_lags_boundary():
+    """Verify that with lags, overlapping bins use [left, right) and spikes can appear in multiple bins."""
+    print("Testing bin_signal_lags_boundary")
+
+    # Signal: one point at t=10, bins at [0, 5, 10, 15], lags=3
+    # Bin 1 becomes [5-3, 10+3) = [2, 13), bin 2 becomes [10-3, 15+3) = [7, 18)
+    # So t=10 should be in both bin 1 and bin 2
+    X = np.array([10.0])
+    Y = np.array([1.0])
+    bins = np.array([0.0, 5.0, 10.0, 15.0])
+
+    _, out = bin_signal(X, Y, bins=bins, bin_func=np.sum, padding=None, lags=3.0)
+
+    assert out[1] == 1.0, f"With lags, t=10 should be in bin 1 (lagged), got: {out}"
+    assert out[2] == 1.0, f"With lags, t=10 should be in bin 2 (lagged), got: {out}"
+    print("  lags overlap: passed")
+
+    # t=10 should NOT be in bin 3 ([15-3, 15+3) = [12, 18)) — wait, it IS in [12,18)? No, 10 < 12. Correct.
+    assert out[3] == 0.0, f"With lags, t=10 should NOT be in bin 3, got: {out}"
+    print("  lags exclusion: passed")
+
+    print("test_bin_signal_lags_boundary: PASSED")
