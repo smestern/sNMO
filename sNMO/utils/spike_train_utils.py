@@ -10,10 +10,18 @@ except:
 
 try: 
     from elephant.statistics import cv2, lv, cv, lvr
-    import quantities as pq #elephant uses units, but different from brian2
-    from neo import SpikeTrain
 except:
     print("elephant not installed, some functions will not work")
+
+try:
+    import quantities as pq #elephant uses units, but different from brian2
+except:
+    print("quantities not installed, some functions will not work")
+
+try:
+    from neo import SpikeTrain
+except:
+    print("quantities or neo not installed, some functions will not work")
     SpikeTrain = np.ScalarType
 
 #% MISC utils %#
@@ -498,7 +506,7 @@ def state_to_int(state, Label_Dict=STATE_DICT_NEW):
     else:
         raise Exception("State must be a string or numpy array")
 
-def compute_states(isi, sil=25, burst=8, intraburst=25, tonic_state_thres = 2, burst_state_thres = 0.05,
+def compute_states(isi, spike_train=None, sil=25, burst=8, intraburst=25, tonic_state_thres = 2, burst_state_thres = 0.05,
                 bins=None, binwidth=3000, rolling_mean=True, binary=True, bin_signal_kwargs={'bin_func':np.sum, "lags": 1*1000}, rm_kwargs={'window_n': 3, 'padding': np.nanmean}):
     """
     Computes the states of the ISI array, using the filter_bursts and filter_tonic functions. Returns the "states" in the context of the Ichiyama
@@ -529,11 +537,16 @@ def compute_states(isi, sil=25, burst=8, intraburst=25, tonic_state_thres = 2, b
         bins = bins
         binwidth  = bins[1] - bins[0]
 
+    if spike_train is None:
+        abs_spike_times = np.cumsum(isi)
+    else:
+        abs_spike_times = spike_train
+
     #filter the bursts and tonic spikes
     labelb, bursts, non_bursts = filter_bursts(isi, burst=burst, sil=sil, intraburst=intraburst, binary=True, only_initial=True)
     labelt, tonic, non_tonic = filter_tonic(isi, sil=sil, intraburst=intraburst,)
-    _, binned_burst = bin_signal(np.cumsum(isi), labelb, bins=bins, **bin_signal_kwargs)
-    _, binned_tonic = bin_signal(np.cumsum(isi), labelt, bins=bins, **bin_signal_kwargs)
+    _, binned_burst = bin_signal(abs_spike_times, labelb, bins=bins, **bin_signal_kwargs)
+    _, binned_tonic = bin_signal(abs_spike_times, labelt, bins=bins, **bin_signal_kwargs)
 
     #transform into a rate
     binned_burst = binned_burst / (binwidth /1000) #convert to rate
@@ -908,6 +921,7 @@ def plot_switching_units(isi, switch, num, burst_thres=0.2, tonic_thres=0.1, n=5
     return len(good_units)
             
 
+
 ## Elephant functions
 
 #these functions are proxy functions for the elephant functions, and are used to cast the data into the correct format
@@ -1008,3 +1022,368 @@ def pcv2(isi):
 #mostly focused on time-indepedent distances
 
 MOVED  = "TO SNMO"
+
+
+#% STRONG ET AL. 1998 ENTROPY RATE %#
+# Direct-method Shannon entropy rate of a spike train, following:
+#   [1] Strong, Koberle, de Ruyter van Steveninck & Bialek (1998),
+#       "Entropy and Information in Neural Spike Trains",
+#       Phys. Rev. Lett. 80:197-200.  (Eqs. 1, 3, 5, 6, 7)
+#   [2] Panzeri, Senatore, Montemurro & Petersen (2007),
+#       "Correcting for the Sampling Bias Problem in Spike Train Information
+#       Measures", J. Neurophysiol. 98:1064-1072.  (QE data fractions; bias
+#       direction; Ns/R undersampling rule of thumb, their Eq. 4)
+#   [3] Ma (1981), J. Stat. Phys. 26:221.  (coincidence lower bound)
+#   [4] Borst & Theunissen (1999), "Information theory and neural coding",
+#       Nat. Neurosci. 2:947-957.  (direct method context; resampling error
+#       bars, their ref. 29; limiting-time-resolution interpretation)
+# Only the total entropy rate S(dt) is estimated. Noise entropy N(dt) and
+# mutual information (Rinfo = S - N, [1] p.197) require repeated
+# frozen-stimulus trials, which spontaneous recordings do not provide.
+
+
+def _epoch_bin_counts(spike_times_s, epochs, dt_s):
+    """Discretize spikes into count letters per epoch ([1] p.197: "discretizing
+    the spike train into time bins of size dt").
+
+    Letters are spike COUNTS, not binary — [1] used 0/1 letters at dt = 3 ms;
+    counts generalize safely to large dt where bins hold many spikes
+    (overflow-safe; no clipping).
+    takes:
+        spike_times_s: 1D array of spike times (s)
+        epochs: list of (t_start, t_end) tuples (s), assumed disjoint
+        dt_s: bin width dt (s)
+    returns:
+        counts_list: list of 1D int count arrays, one per epoch
+        n_spikes: number of spikes falling inside the binned epochs
+        duration_s: total binned duration (s)
+    """
+    spike_times_s = np.asarray(spike_times_s, dtype=float)
+    counts_list = []
+    n_spikes = 0
+    duration_s = 0.0
+    for (t0, t1) in epochs:
+        n_bins = int(np.floor((t1 - t0) / dt_s + 1e-9))
+        if n_bins < 1:
+            continue
+        edges = t0 + dt_s * np.arange(n_bins + 1)
+        c, _ = np.histogram(spike_times_s, bins=edges)
+        counts_list.append(c.astype(np.int64))
+        n_spikes += int(c.sum())
+        duration_s += n_bins * dt_s
+    return counts_list, n_spikes, duration_s
+
+
+def _words_from_counts(counts, L):
+    """Sliding T-window words of L letters within one epoch ([1] p.197:
+    "examining segments of the spike train in windows of length T, so that
+    each possible neural response is a 'word' with T/dt symbols").
+    Words never span epoch boundaries."""
+    n = counts.size
+    if n < L:
+        return np.empty((0, L), dtype=counts.dtype)
+    return np.stack([counts[i:n - L + 1 + i] for i in range(L)], axis=1)
+
+
+def _word_ids(words):
+    """Integer id per unique word via a row-hash (void view). Overflow-safe
+    for any count magnitude, unlike binary bit-packing."""
+    w = np.ascontiguousarray(words)
+    void = w.view(np.dtype((np.void, w.dtype.itemsize * w.shape[1]))).ravel()
+    _, ids = np.unique(void, return_inverse=True)
+    return ids
+
+
+def _plugin_entropy_bits(ids):
+    """Naive (plug-in) word entropy, Eq. 1 of [1]:
+    S_naive = -sum_i p_i log2 p_i."""
+    c = np.bincount(ids)
+    c = c[c > 0]
+    p = c / c.sum()
+    return float(-(p * np.log2(p)).sum())
+
+
+def _size_extrapolated_entropy_bits(ids):
+    """Infinite-data-size extrapolation, Eq. 3 of [1]:
+        S_naive(T, dt; size) = S(T, dt) + S1/size + S2/size^2
+    evaluated on data fractions {N, N/2, N/4} averaged over the disjoint
+    halves/quarters (Quadratic Extrapolation convention of [2]). The plug-in
+    entropy is biased DOWNWARD (Miller 1955; Paninski 2003; [2] Fig. 2), so
+    the intercept S0 normally lies at or above the full-data naive value.
+    returns:
+        S0: extrapolated entropy (bits/word)
+        S_naive_full: full-data plug-in entropy (bits/word)
+    """
+    N = ids.size
+    S_full = _plugin_entropy_bits(ids)
+    S_half = np.mean([_plugin_entropy_bits(ids[:N // 2]),
+                      _plugin_entropy_bits(ids[N // 2:])])
+    S_quarter = np.mean([_plugin_entropy_bits(ids[j * N // 4:(j + 1) * N // 4])
+                         for j in range(4)])
+    # x = inverse data fraction (1/size up to a constant absorbed in S1, S2)
+    x = np.array([1.0, 2.0, 4.0])
+    y = np.array([S_full, S_half, S_quarter])
+    coef = np.polyfit(x, y, 2)  # exact quadratic through 3 points
+    S0 = float(coef[2])  # value at x -> 0, i.e. infinite data
+    return S0, S_full
+
+
+def _ma_bound_bits(words, ids):
+    """Ma coincidence lower bound, Eq. 5 of [1] (after [3]):
+        S_Ma = -sum_{Nsp} P(Nsp) log2[ P(Nsp) * 2 n_c(Nsp) /
+                                       (N_obs(Nsp) (N_obs(Nsp) - 1)) ]
+    with coincidences n_c counted within fixed-spike-count word classes,
+    because the bound is tightest for near-uniform distributions ([1] p.199).
+    Classes with N_obs < 2 are skipped and zero-coincidence classes clipped to
+    n_c = 1; both choices lower the bound, keeping it a valid lower bound.
+    """
+    N = words.shape[0]
+    nsp = words.sum(axis=1)
+    S_ma = 0.0
+    for k in np.unique(nsp):
+        m = nsp == k
+        Nk = int(m.sum())
+        if Nk < 2:
+            continue
+        ck = np.bincount(ids[m])
+        ck = ck[ck > 0]
+        n_c = max(int((ck * (ck - 1) // 2).sum()), 1)
+        Pk = Nk / N
+        Pc_k = 2.0 * n_c / (Nk * (Nk - 1.0))
+        S_ma += -Pk * np.log2(Pk * Pc_k)
+    return float(S_ma)
+
+
+_STRONG_NAN_SUMMARY = dict(
+    S_bps=np.nan, S_bps_se=np.nan, S_bps_jk_se=np.nan,
+    S_bits_per_spike=np.nan, plateau_upper_bound_bps=np.nan,
+    ma_lower_bound_bps=np.nan, ma_consistent=False, n_spikes=0,
+    duration_s=0.0, K_max=0, multi_spike_bin_frac=np.nan, K_warn=np.nan)
+
+
+def _strong_failure(reason, **overrides):
+    summary = dict(_STRONG_NAN_SUMMARY, reason=reason, **overrides)
+    return {"summary": summary, **summary,
+            "T_s": np.array([]), "S_T": np.array([]),
+            "S_T_naive": np.array([]), "ma_bps_T": np.array([]),
+            "usable_T": np.array([], dtype=bool), "dt_s": np.nan,
+            "fit_coef": None}
+
+
+def _strong_core(spike_times_s, epochs, dt_s, l_max, min_words):
+    """Single pass of the Strong et al. [1] direct-method pipeline."""
+    if len(epochs) == 0:
+        return _strong_failure("no epochs")
+    counts_list, n_spikes, duration_s = _epoch_bin_counts(
+        spike_times_s, epochs, dt_s)
+    if len(counts_list) == 0:
+        return _strong_failure("epochs shorter than one bin")
+    # letter statistics: counts >1 per bin mean dt is coarse relative to ISIs
+    all_counts = np.concatenate(counts_list)
+    occupied = all_counts > 0
+    K_max = int(all_counts.max()) if all_counts.size else 0
+    multi_frac = (float((all_counts > 1).sum()) / occupied.sum()
+                  if occupied.any() else 0.0)
+    K_warn = bool(multi_frac > 0.01)
+    base = dict(n_spikes=int(n_spikes), duration_s=float(duration_s),
+                K_max=K_max, multi_spike_bin_frac=float(multi_frac),
+                K_warn=K_warn)
+    if n_spikes < 10:
+        return _strong_failure(f"too few spikes (n={n_spikes})", **base)
+
+    # word-length sweep: T = L*dt for L = 1..l_max
+    if l_max is None:
+        l_max = 25
+    max_bins = max(c.size for c in counts_list)
+    l_values = np.arange(1, min(l_max, max_bins) + 1)
+    T_s = l_values * dt_s
+    S_T = np.full(l_values.size, np.nan)
+    S_T_naive = np.full(l_values.size, np.nan)
+    ma_bits = np.full(l_values.size, np.nan)
+    sampled_ok = np.zeros(l_values.size, dtype=bool)
+    for i, L in enumerate(l_values):
+        words = [_words_from_counts(c, L) for c in counts_list]
+        words = np.vstack([w for w in words if w.shape[0] > 0]) \
+            if any(w.shape[0] > 0 for w in words) else np.empty((0, L))
+        n_words = words.shape[0]
+        if n_words < min_words:
+            continue
+        ids = _word_ids(words)
+        n_unique = int(ids.max()) + 1
+        # Ns/R >= ~2 undersampling rule of thumb ([2], discussion of their Eq. 4)
+        sampled_ok[i] = (n_words / n_unique) >= 2.0
+        S_T[i], S_T_naive[i] = _size_extrapolated_entropy_bits(ids)
+        ma_bits[i] = _ma_bound_bits(words, ids)
+
+    # usable T ([1] p.199): estimate is unreliable once it falls below the Ma
+    # bound ("crashes into" it); also require adequate word sampling per [2]
+    usable = (np.isfinite(S_T) & np.isfinite(ma_bits)
+              & (S_T >= ma_bits * (1 - 1e-9)) & sampled_ok)
+    ma_bps_T = ma_bits / T_s
+    diag = {"T_s": T_s, "S_T": S_T, "S_T_naive": S_T_naive,
+            "ma_bps_T": ma_bps_T, "usable_T": usable, "dt_s": float(dt_s)}
+    if usable.sum() < 3:
+        res = _strong_failure("insufficient usable T (<3): undersampled",
+                              **base)
+        res.update(diag)
+        res["summary"].update(base)
+        return res
+
+    # extensive-limit extrapolation, Eq. 6 of [1]:
+    #   S(T,dt)/T = S(dt) + C(dt)/T + ...  -> linear in 1/T, intercept = rate
+    x = 1.0 / T_s[usable]
+    y = S_T[usable] / T_s[usable]
+    if usable.sum() >= 4:
+        coef, cov = np.polyfit(x, y, 1, cov=True)
+        S_bps_se = float(np.sqrt(cov[1, 1]))
+    else:
+        coef = np.polyfit(x, y, 1)
+        S_bps_se = np.nan
+    S_bps = float(coef[1])
+    if not np.isfinite(S_bps) or S_bps <= 0:
+        res = _strong_failure("rate fit failed (nonpositive intercept)",
+                              **base)
+        res.update(diag)
+        res["summary"].update(base)
+        return res
+
+    # derivative upper bound, Eq. 7 of [1]:
+    #   [S(T+dt,dt) - S(T,dt)]/dt >= S(dt) for all T, tightening with T
+    # Read out as the MEDIAN of the difference quotients over usable T (the
+    # "broad plateau" of [1] p.199, +/-2.7% over 18<T<60 ms there): the strict
+    # min lands on the largest-T difference, where the downward sampling bias
+    # of S(T) corrupts the bound guarantee. Difference quotients between
+    # consecutive usable T average adjacent bounds so remain valid bounds.
+    u_idx = np.where(usable)[0]
+    dS = np.diff(S_T[u_idx]) / np.diff(T_s[u_idx])
+    dS = dS[dS > 0]
+    plateau_bps = float(np.median(dS)) if dS.size else np.nan
+    # Ma bound reported at the largest usable T, where it is tightest [1]
+    ma_bps = float(ma_bps_T[u_idx[-1]])
+    # consistency: ma <= S <= plateau within 2% tolerance for sampling noise
+    ma_consistent = bool(np.isfinite(plateau_bps)
+                         and S_bps >= ma_bps * 0.98
+                         and S_bps <= plateau_bps * 1.02)
+    bits_per_spike = (S_bps * duration_s / n_spikes) if n_spikes else np.nan
+
+    summary = dict(base, S_bps=S_bps, S_bps_se=S_bps_se, S_bps_jk_se=np.nan,
+                   S_bits_per_spike=float(bits_per_spike),
+                   plateau_upper_bound_bps=plateau_bps,
+                   ma_lower_bound_bps=ma_bps, ma_consistent=ma_consistent,
+                   reason="ok")
+    res = {"summary": summary, **summary, "fit_coef": coef}
+    res.update(diag)
+    return res
+
+
+def strong_entropy_rate(spike_times_s, epochs, dt_s, n_jackknife=0,
+                        l_max=None, min_words=16):
+    """Shannon entropy rate S(dt) of a spike train (bits/s), direct method of
+    Strong et al. 1998 [1].
+
+    Pipeline (equation numbers refer to [1]):
+      1. bin spikes at resolution dt into count letters, per epoch
+      2. sliding words of L letters (T = L*dt), L = 1..l_max
+      3. naive word entropy (Eq. 1) extrapolated to infinite data size
+         (Eq. 3; fractions N, N/2, N/4 per the QE convention of [2])
+      4. keep T where the estimate stays above the Ma coincidence bound
+         (Eq. 5, [3]) and words are adequately sampled ([2])
+      5. extrapolate S(T)/T vs 1/T to the extensive limit (Eq. 6);
+         the intercept is S(dt) in bits/s, SE from the fit covariance
+      6. report the Eq. 7 derivative upper bound ("plateau") and Ma lower
+         bound as consistency checks (valid results satisfy Ma <= S <= plateau)
+
+    takes:
+        spike_times_s: 1D array of absolute spike times in SECONDS
+        epochs: list of (t_start, t_end) tuples in seconds; only spikes inside
+                are analysed, words never span epoch boundaries
+        dt_s: time resolution dt in seconds (e.g. 0.003 for 3 ms as in [1])
+        n_jackknife: if >0 and >=2 epochs, run up to n_jackknife
+                     leave-one-epoch-out folds and report the jackknife SE of
+                     S(dt) (resampling error bars per [4], their ref. 29)
+        l_max: maximum word length in letters (default 25)
+        min_words: minimum word count required at a given T (quarters of the
+                   data must remain estimable for Eq. 3)
+    returns:
+        res: dict with
+          'summary': {S_bps, S_bps_se, S_bps_jk_se, S_bits_per_spike,
+                      plateau_upper_bound_bps, ma_lower_bound_bps,
+                      ma_consistent, n_spikes, duration_s, K_max,
+                      multi_spike_bin_frac, K_warn, reason}
+          (all summary keys are duplicated at the top level of res)
+          'T_s': word window lengths T (s); 'S_T': size-extrapolated word
+          entropies S(T) (bits); 'S_T_naive', 'ma_bps_T', 'usable_T',
+          'fit_coef', 'dt_s': diagnostics for plot_strong_diagnostic.
+        Never raises on sparse data: S_bps is NaN and 'reason' explains why.
+    """
+    epochs = [tuple(e) for e in epochs]
+    res = _strong_core(spike_times_s, epochs, dt_s, l_max, min_words)
+    if n_jackknife and len(epochs) >= 2 and np.isfinite(res["S_bps"]):
+        # leave-one-epoch-out jackknife; SE = sqrt((n-1)/n * sum (th_i - th)^2)
+        n_folds = min(int(n_jackknife), len(epochs))
+        thetas = []
+        for k in range(n_folds):
+            sub = [e for j, e in enumerate(epochs) if j != k]
+            r_k = _strong_core(spike_times_s, sub, dt_s, l_max, min_words)
+            if np.isfinite(r_k["S_bps"]):
+                thetas.append(r_k["S_bps"])
+        if len(thetas) >= 2:
+            thetas = np.asarray(thetas)
+            n = thetas.size
+            jk_se = float(np.sqrt((n - 1) / n *
+                                  np.sum((thetas - thetas.mean()) ** 2)))
+            res["S_bps_jk_se"] = jk_se
+            res["summary"]["S_bps_jk_se"] = jk_se
+    return res
+
+
+def plot_strong_diagnostic(res, ax=None, title=None):
+    """Diagnostic plot for strong_entropy_rate: S(T)/T vs 1/T with the Eq. 6
+    linear extrapolation [1] (cf. [1] Fig. 3). Filled markers = usable T;
+    open markers = T rejected by the Ma-bound / sampling criteria; dotted
+    line = Ma lower bound at the largest usable T; dashed line = Eq. 7
+    plateau upper bound.
+    takes:
+        res: output dict of strong_entropy_rate
+        ax: matplotlib axis (default: current axis)
+        title: optional axis title
+    returns:
+        ax: the axis plotted into
+    """
+    if ax is None:
+        ax = plt.gca()
+    T = np.asarray(res.get("T_s", []))
+    S = np.asarray(res.get("S_T", []))
+    if T.size == 0 or not np.isfinite(S).any():
+        ax.text(0.5, 0.5, f"no estimate\n({res.get('reason', 'n/a')!r})",
+                ha="center", va="center", transform=ax.transAxes)
+        return ax
+    usable = np.asarray(res.get("usable_T", np.zeros(T.size, dtype=bool)))
+    ok = np.isfinite(S)
+    inv_T = 1.0 / T
+    m_use = ok & usable
+    m_rej = ok & ~usable
+    ax.plot(inv_T[m_use], S[m_use] / T[m_use], "o", color="k",
+            label="usable T")
+    if m_rej.any():
+        ax.plot(inv_T[m_rej], S[m_rej] / T[m_rej], "o", mfc="white",
+                color="k", label="rejected T")
+    coef = res.get("fit_coef", None)
+    if coef is not None:
+        xf = np.linspace(0, inv_T[m_use].max() if m_use.any()
+                         else inv_T.max(), 50)
+        ax.plot(xf, np.polyval(coef, xf), "-", color="tab:red",
+                label=f"Eq. 6 fit: S={res['S_bps']:.1f} bits/s")
+        ax.plot(0, res["S_bps"], "*", color="tab:red", ms=12, zorder=5)
+    if np.isfinite(res.get("ma_lower_bound_bps", np.nan)):
+        ax.axhline(res["ma_lower_bound_bps"], ls=":", color="tab:blue",
+                   label="Ma lower bound (Eq. 5)")
+    if np.isfinite(res.get("plateau_upper_bound_bps", np.nan)):
+        ax.axhline(res["plateau_upper_bound_bps"], ls="--", color="tab:green",
+                   label="plateau upper bound (Eq. 7)")
+    ax.set_xlabel(r"$1/T$  (1/s)")
+    ax.set_ylabel(r"$S(T)/T$  (bits/s)")
+    if title is not None:
+        ax.set_title(title)
+    ax.legend(fontsize=7)
+    return ax
