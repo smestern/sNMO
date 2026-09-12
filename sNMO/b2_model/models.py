@@ -1,9 +1,17 @@
+"""Built-in Brian2 neuron model definitions.
+
+Models are plain dicts with required keys ``eqs``, ``threshold``, ``reset``,
+``refractory``, ``method``, plus optional I/O metadata keys (see
+``MODEL_DEFAULTS``). Use :func:`validate_model_dict` to check a custom model
+and fill in defaults. Follow this format exactly when adding new models.
+"""
 from brian2 import *
 import copy
 
 # === Default values for optional model dict keys ===
 # These are used by validate_model_dict() to fill in missing keys.
 # When creating a custom model, any of these can be overridden in the model dict.
+#: Defaults applied by :func:`validate_model_dict` for optional model-dict keys.
 MODEL_DEFAULTS = {
     'input_var': 'in_current',   # TimedArray variable name referenced in equations
     'input_unit': pamp,          # Brian2 unit to multiply raw input data by
@@ -13,6 +21,7 @@ MODEL_DEFAULTS = {
     'init_var': {},              # Initial conditions: str → copy from var, numeric → set directly
 }
 
+#: Keys every model dict must define.
 REQUIRED_KEYS = {'eqs', 'threshold', 'reset', 'refractory', 'method'}
 
 
@@ -23,7 +32,20 @@ def validate_model_dict(model_dict):
     Optional keys with defaults: input_var, input_unit, output_var, output_unit,
     record_vars, init_var.
 
-    Returns a new dict (does not mutate the original).
+    Parameters
+    ----------
+    model_dict : dict
+        Candidate model definition.
+
+    Returns
+    -------
+    dict
+        New dict with defaults filled in (the original is not mutated).
+
+    Raises
+    ------
+    ValueError
+        If any required key is missing.
     """
     missing = REQUIRED_KEYS - set(model_dict.keys())
     if missing:
@@ -39,6 +61,7 @@ def validate_model_dict(model_dict):
 # Built-in single-neuron models
 # ============================================================
 
+#: Adaptive exponential integrate-and-fire (AdEx; Brette & Gerstner 2005).
 adEx = dict(
     eqs=Equations('''
         dv/dt = ( gL*(EL-v) + gL*DeltaT*exp((v - VT)/DeltaT) + I - w ) * (1./C) : volt (unless refractory)
@@ -70,6 +93,7 @@ adEx = dict(
     record_vars=['v'],
 )
 
+#: AdEx variant with an adaptive (slowly recovering) spike threshold ``vc``.
 asqEx = dict(
     eqs=Equations('''
         dv/dt = ( gL*(EL-v) + gL*DeltaT*exp((v - vc)/DeltaT) + I - w ) * (1./C) : volt (unless refractory)
@@ -103,6 +127,7 @@ asqEx = dict(
     record_vars=['v'],
 )
 
+#: Adaptive leaky integrate-and-fire (no exponential spike-initiation term).
 adIF = dict(
     eqs=Equations('''
         dv/dt = ( gL*(EL-v) + I - w ) * (1./C) : volt (unless refractory)
@@ -132,6 +157,7 @@ adIF = dict(
     record_vars=['v'],
 )
 
+#: Conductance-based adaptation AdEx (adaptation as a conductance ``w`` toward ``Ea``).
 cadEx = dict(
     eqs=Equations('''
         dv/dt = ( gL*(EL-v) + gL*DeltaT*exp((v - VT)/DeltaT) + w*(Ea - v) + I ) * (1./C) : volt

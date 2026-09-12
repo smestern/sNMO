@@ -1,3 +1,9 @@
+"""Model-agnostic Brian2 simulation wrapper used by the optimizers.
+
+Provides :class:`brian2_model` (attach real data, run batched simulations,
+derive parameters from data) and :class:`genModel` (AST-based optimization of
+arbitrary Python functions).
+"""
 import logging
 import warnings
 import ast
@@ -359,22 +365,27 @@ def _compute_sweepwise_isi_hist(spike_times, run_time, bins):
     return np.vstack(hists)
 
 def derive_dt(model):
+    """Set ``model.dt`` (ms) from the real time array."""
     from ..utils.snm_utils import compute_dt
     model.dt = compute_dt(model.realX)
 
 def derive_el(model):
+    """Set ``model.EL`` (resting potential) from the real voltage data."""
     from ..utils.snm_utils import compute_rmp
     model.EL = compute_rmp(model.realY, model.realC)
 
 def derive_vt(model):
+    """Set ``model.VT`` (spike threshold) from the spiking sweeps."""
     from ..utils.snm_utils import compute_threshold
     model.VT = compute_threshold(model.realX, model.realY, model.realC, model.spikeSweep)
 
 def derive_spike_times(model):
+    """Set ``model.spike_times`` (seconds, per sweep) via spike detection."""
     from ..utils.snm_utils import detect_spike_times
     model.spike_times = detect_spike_times(model.realX, model.realY, model.realC)
 
 def derive_fi(model):
+    """Set ``model.realFI``, ``realISI``, and ``realISIHist`` from spike times."""
     from ..utils.snm_utils import compute_FI_curve
     model.bins = np.logspace(0, 3, 50)
     model.realFI, model.realISI = compute_FI_curve(model.spike_times, model._run_time)
@@ -389,11 +400,20 @@ def derive_fi(model):
 
 
 class genModel(object):
-    #a generic class for optimization of 'models' representing any generic python function. 
-    # Allows for the user to pass in a function and a dictionary of parameters to optimize
-    # here we will use ast to parse the function and find the optimiziable parameters
-    # we will also use the inspect module to figure out the number of arguments the function takes
-    # and the names of those arguments
+    """Generic optimizer wrapper for arbitrary Python functions.
+
+    Parses a function (or a file of functions) with ``ast``/``inspect`` to
+    discover its optimizable arguments. Separate from the Brian2 workflow.
+
+    Parameters
+    ----------
+    file : str, optional
+        Path to a Python source file to scan for functions.
+    func : callable, optional
+        Function to wrap directly.
+    kwargs : dict, optional
+        Fixed keyword arguments for the wrapped function.
+    """
     def __init__(self, file=None, func=None, kwargs={}) -> None:
         #if the user passes in a file, we will parse the file and find the function(s) in the file
         #if the user passes in a function, we will use that function

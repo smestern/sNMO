@@ -1,11 +1,15 @@
 '''
-Single neuron param fit
-Rough coding space of several (optimizer, random, grid search) methods for optimizing
-params. Can be called from the command line:
-todo - add a command line interface
-    - add a GUI interface
-    - add a GUI interface with a progress bar
-    - make more object oriented
+Single neuron param fit.
+
+Rough coding space of several (optimizer, random, grid search) methods for
+optimizing params. Can be called from the command line.
+
+Todo:
+
+- add a command line interface
+- add a GUI interface
+- add a GUI interface with a progress bar
+- make more object oriented
 '''
 import argparse
 import logging
@@ -33,11 +37,12 @@ try:
 except ImportError:
     sbi_loaded = False
 
-from b2_model.brian2_model import brian2_model
-from optimizer import snmOptimizer
-import loadNWB as lnwb
-from utils import *
-from error import zErrorMetric,weightedErrorMetric 
+from .b2_model.brian2_model import brian2_model
+from .optimizer import snmOptimizer
+from .utils import loadNWB as lnwb
+from .utils import *
+from .error import zErrorMetric,weightedErrorMetric
+from .error.errorFeatures import model_feature_curve
 warnings.filterwarnings("ignore")
 
 #to allow parallel processing
@@ -47,11 +52,38 @@ default_dtype = torch.float32 if sbi_loaded else None
 
 # === Global Settings ===
 DEFAULT_Optimizer = partial(snmOptimizer, backend='ng')
-ERROR_func = error_curves #should accept 2 arrays, the ground truth and the model output, and optionally object. Should return a N x 1 array of errors
+ERROR_func = None #legacy `error_curves` was never ported; should accept 2 arrays, the ground truth and the model output, and optionally object. Should return a N x 1 array of errors
 ERROR_scaler = weightedErrorMetric
 
 # === MAIN FUNCTION ===
 class snmFitter():
+    """Object-oriented single-neuron fitting interface (work in progress).
+
+    Wraps the functional fitting code below into a class combining a model, an
+    optimizer, and an error metric.
+
+    Parameters
+    ----------
+    optimizer_settings : dict, optional
+        Optimizer settings, including per-model parameter constraints.
+    model : brian2_model, optional
+        Model with data attached. Mutually exclusive with ``file``.
+    file : str, optional
+        Path to an NWB/ABF file to load. Mutually exclusive with ``model``.
+    optimizer : str or functools.partial, optional
+        Backend name (``'ng'``, ``'skopt'``, ``'ax'``, ``'sbi'``) or a
+        preconfigured ``snmOptimizer`` partial.
+    rounds : int, optional
+        Number of optimization rounds, by default 500.
+    batch_size : int, optional
+        Candidates per round, by default 500.
+    error_func : callable, optional
+        Error function taking ground truth and model output arrays.
+    error_scaler : class, optional
+        Error scaler class, by default ``weightedErrorMetric``.
+    output_folder : str, optional
+        Folder for fit outputs.
+    """
     #WIP class that transforms the functional code below into a OOP class
     #this class should accept or create 3 objects, a model, a optimizer, and error metric
     #the model should be a brian2 model object, with a dataC, dataY, dataX, spike_time, and spikeSweep, 
@@ -81,6 +113,24 @@ class snmFitter():
         #handle the 
 
     def run_optimizer(self, file=None, optimizer_settings=None, optimizer=None, kwargs=None) -> dict:
+        """Run the optimization, optionally overriding the file/settings/optimizer.
+
+        Parameters
+        ----------
+        file : str, optional
+            NWB/ABF file to (re)load before fitting.
+        optimizer_settings : dict, optional
+            Optimizer settings override.
+        optimizer : str or functools.partial, optional
+            Optimizer override.
+        kwargs : dict, optional
+            Attribute overrides applied to the fitter before running.
+
+        Returns
+        -------
+        dict
+            Best-fit parameters.
+        """
         if kwargs is not None:
             #update the locals with the kwargs if the user passed them in
             if kwargs is not None:
@@ -254,18 +304,28 @@ class snmFitter():
 
 
 def run_optimizer(file, optimizer_settings, optimizer='ng', rounds=500, batch_size=500, sweep_upper_cut=None):
-    ''' Runs the optimizer for a given file, using user specfied params and _rounds
+    """Run the optimizer for a given file using user-specified params and rounds.
 
-    Takes:
-    file (str) : A file path to a NWB file. To be fit to  
-    (optional)  
-    optimizer (str) : the optimizer protocol to use, either 'ng' or 'snpe'  
-    rounds_ (int) : the number of _rounds to run  
-    batch_size_ (int) : the number of neuron-param combos to try in parallel  
+    Parameters
+    ----------
+    file : str
+        Path to a NWB file to be fit.
+    optimizer_settings : dict
+        Optimizer settings, including model constraints.
+    optimizer : str, optional
+        Backend: 'ng', 'skopt', 'ax', 'sbi'/'snpe', by default 'ng'.
+    rounds : int, optional
+        Number of optimization rounds, by default 500.
+    batch_size : int, optional
+        Neuron-param combos tried in parallel per round, by default 500.
+    sweep_upper_cut : int, optional
+        Sweep index to stop at when loading data.
 
-    Returns:
-    results : the best fit params for the cell  
-     '''
+    Returns
+    -------
+    dict
+        Best-fit parameters for the cell.
+    """
     global _rounds
     global _batch_size
     _rounds= rounds #Set the global settings to the user passed in params
@@ -704,6 +764,22 @@ def _check_min_loss_gradient(min_ar, num_no_improvement=10, threshold=1e-5):
     return pass_check
 
 def sub_eq(model, value, eq_str):
+    """Replace one equation (by variable name) in a model's Brian2 equations.
+
+    Parameters
+    ----------
+    model : brian2_model
+        Model whose ``_model['eqs']`` will be rebuilt.
+    value : str
+        Variable name of the equation to replace.
+    eq_str : str
+        Replacement equation string.
+
+    Returns
+    -------
+    brian2_model
+        The model with substituted equations.
+    """
     from brian2.equations.equations import parse_string_equations, SingleEquation
     new_equations = {}
     for eq in model._model['eqs'].values():

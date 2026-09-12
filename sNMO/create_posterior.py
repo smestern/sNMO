@@ -1,15 +1,20 @@
+"""Generate an SBI posterior for later reuse as a prefit prior.
 
+Runs simulations sampled from the prior and trains an SNPE posterior, saving
+the posterior/density-estimator/prior as pickles for the SBI optimizer's
+``prefit_posterior`` option.
+"""
 import os
 import argparse
 from brian2 import *
-from utils import *
-from loadNWB import *
+from .utils import *
+from .utils.loadNWB import *
 import pandas as pd
 import numpy as np
-from snm_fit import load_data_and_model
+from .snm_fit import load_data_and_model
 from pickle import dump, load
 import json
-from optimizer import snmOptimizer
+from .optimizer import snmOptimizer
 
 try:
     import torch
@@ -21,7 +26,8 @@ try:
 except ImportError:
     sbi_loaded = False
 
-with open('optimizer_settings.json') as f:
+# resolve relative to this file so the module is importable from any CWD
+with open(os.path.join(os.path.dirname(__file__), 'optimizer_settings.json')) as f:
         optimizer_settings = json.load(f)
 
 def generate_posterior(tag='', load_prev=True, ):

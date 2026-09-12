@@ -1,3 +1,10 @@
+"""Spike-train transformation and analysis utilities.
+
+Backend-agnostic loading/casting of spike trains (Brian2, Neo, numpy), ISI
+train construction, burst/tonic filtering and state labeling (Ichiyama et al.
+2022), binned firing rates, elephant statistic proxies, entropy estimation,
+and plotting helpers. Spike times are in seconds; ISIs in ms.
+"""
 import numpy as np
 from scipy import stats
 from brian2 import SpikeMonitor, Quantity, second, ms, SpikeGeneratorGroup, units
@@ -28,6 +35,11 @@ except:
 #Tools for loading or transforming spike trains
 
 def process_spike_train(st):
+    """Convert one spike-train-like object to a plain numpy array (seconds).
+
+    Handles Brian2 Quantities/SpikeMonitors, Neo SpikeTrains, dicts, and
+    (nested) lists; other inputs pass through unchanged.
+    """
     if isinstance(st, Quantity):
         return st / second
     elif isinstance(st, SpikeTrain):
@@ -45,13 +57,20 @@ def process_spike_train(st):
         return st
 
 def cast_backend_spk(spike_trains):
-    """
-    Checks the backend of the spike trains, and transforms them into a list of numpy arrays, should be used for all functions.
-    removes brian2 units and brian2 backends
-    takes:
-        spike_trains: the spike trains to check. Can be a list of spike trains, a list of lists of spike trains, a dict of spike trains, a brian2 spike monitor, or a neo spike train
-    returns:
-        spike_trains: a list of spike trains
+    """Normalize spike trains from any backend into lists of numpy arrays.
+
+    Removes Brian2 units and backend containers; should be applied to inputs
+    of all spike-train functions.
+
+    Parameters
+    ----------
+    spike_trains : list, dict, numpy.ndarray, brian2.SpikeMonitor, or neo.SpikeTrain
+        Spike trains in any supported container, times in seconds.
+
+    Returns
+    -------
+    list of numpy.ndarray
+        Spike trains as plain arrays (seconds).
     """
     if isinstance(spike_trains, list) or isinstance(spike_trains, np.ndarray):
         if len(spike_trains) < 1:
@@ -64,13 +83,27 @@ def cast_backend_spk(spike_trains):
         return process_spike_train(spike_trains)
     
 def build_n_train(isi, n=2, padding=np.nan, truncate=True):
-    """Builds a n-dimensional isi array from a 1D isi array. For use in the swasserstein distance functions, and the joint-ISI plots
-    takes:
-        isi: the isi array in ms
-        n: the number of dimensions to build
-        padding: the value to pad the array with
-    returns:
-        isi_corr: the n-dimensional isi array"""
+    """Build an n-dimensional lagged ISI array from a 1-D ISI array.
+
+    Used by the Wasserstein distance functions and joint-ISI plots.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    n : int, optional
+        Number of lag dimensions, by default 2.
+    padding : float or callable, optional
+        Value (or function of the array) used to fill trailing lags,
+        by default NaN (replaced via ``nan_to_num``).
+    truncate : bool, optional
+        Drop the final padded rows, by default True.
+
+    Returns
+    -------
+    numpy.ndarray
+        Lagged ISI array of shape ``(len(isi) - n + 1, n)`` when truncated.
+    """
     isi_corr = isi
 
     if np.isscalar(padding):
@@ -90,14 +123,25 @@ def build_n_train(isi, n=2, padding=np.nan, truncate=True):
     return isi_corr_out
 
 def build_isi_from_spike_train(spike_trains, low_cut=0., high_cut=None, indiv=True):
-    """ Builds an ISI array from a spike train. This is used for the joint-ISI plots.
-    takes:
-        spike_trains: the spike trains to build the ISI array from
-        low_cut: the low cut off for the ISI array
-        high_cut: the high cut off for the ISI array
-        indiv: whether to return the ISI array as a list of arrays, or a single array
-    returns:
-        ISI_: the ISI array"""
+    """Build ISI arrays (ms) from spike trains (seconds).
+
+    Parameters
+    ----------
+    spike_trains : list of numpy.ndarray
+        Spike trains, times in seconds (any supported backend).
+    low_cut : float, optional
+        Discard spikes before this time (s), by default 0.
+    high_cut : float, optional
+        Discard spikes after this time (s), by default None.
+    indiv : bool, optional
+        Return a list of per-train arrays (True) or one stacked array
+        (False), by default True.
+
+    Returns
+    -------
+    list of numpy.ndarray or numpy.ndarray
+        ISI train(s), in ms.
+    """
     spike_trains = cast_backend_spk(spike_trains)
     ISI_ = []
     N = len(spike_trains)
@@ -121,7 +165,13 @@ def build_isi_from_spike_train(spike_trains, low_cut=0., high_cut=None, indiv=Tr
 isi_from_spike_train = build_isi_from_spike_train #alias to old function name
 
 def unweave_spikes(times, ids):
-    """Unweave spikes in a given time array with corresponding ids"""
+    """Split a flat spike-time array into per-unit arrays by id.
+
+    Returns
+    -------
+    tuple
+        ``(times_list, unique_ids)``.
+    """
     ids_ = np.unique(ids)
     times_ = []
     for x in ids_:
@@ -129,7 +179,14 @@ def unweave_spikes(times, ids):
     return times_, ids_
 
 def weave_spikes(times, ids=None):
-    """Weave spikes in a given time array with corresponding ids"""
+    """Flatten per-unit spike arrays into a single time array with unit ids.
+
+    Returns
+    -------
+    tuple
+        ``(times_flat, ids_flat)``; ids are generated from list position when
+        not provided.
+    """
     times_ = np.hstack(times)
     if ids is None:
         ids_ = np.hstack([np.full(len(x), i) for i, x in enumerate(times)])
@@ -141,14 +198,22 @@ def weave_spikes(times, ids=None):
 ## ICHIYAMA ET AL. 2022 summary functions
 
 def inter_burst_hist(isi,bins=np.logspace(0,5), low_cut=None):
-    """ Computes the histogram of the interburst intervals, and returns the raw interburst intervals
-    takes:
-        isi: the isi array in ms
-        low_cut: the low cut off for the interburst intervals
-        bins: the bins to use for the histogram
-    returns:
-        inter_burst: the histogram of the interburst intervals
-        burst_times: the raw interburst intervals
+    """Histogram of inter-burst intervals, plus the raw intervals.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    bins : numpy.ndarray, optional
+        Histogram bins, by default ``np.logspace(0, 5)``.
+    low_cut : float, optional
+        Discard bursts preceded by an ISI below this value (legacy).
+
+    Returns
+    -------
+    tuple
+        ``(inter_burst, burst_times)``: normalized histogram and raw
+        inter-burst intervals.
     """
 
     labeled_isi, bursts, interburst = filter_bursts(isi, label_sil=True) #get the bursts
@@ -164,20 +229,29 @@ def inter_burst_hist(isi,bins=np.logspace(0,5), low_cut=None):
 
 
 def inter_burst_mean(isi, low_cut=10):
+    """Mean and median inter-burst interval derived from :func:`inter_burst_hist`."""
     inter_burst, pre_burst = inter_burst_hist(isi, low_cut=low_cut)
     mean = np.nanmean(pre_burst)
     median = np.nanmedian(pre_burst)
     return mean, median
 
 def preceeding_sil_per_event_len(isi, event_len_bins=np.arange(0, 6), silence=3):
-    """
-    Computes the preceeding silence for each event length. This is the time between bursts based on how many spikes are in the burst.
-    takes:
-        isi: the isi array in ms
-        event_len_bins: the bins to use for the event length
-    returns:
-        event_len_burst_times: the preceeding silence for each event length (list of arrays)
-        event_len_uni: the unique event lengths
+    """Preceding silence duration grouped by burst event length.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    event_len_bins : numpy.ndarray, optional
+        Bins for burst event length (spikes per burst), by default 0-5.
+    silence : float, optional
+        Minimum silence (ms) defining a burst onset, by default 3.
+
+    Returns
+    -------
+    tuple
+        ``(event_len_burst_times, event_len_bins)``: list of preceding-silence
+        arrays (seconds) per event-length bin, and the bins used.
     """
     labeled_isi, bursts, interburst = filter_bursts(isi, sil=silence, label_sil=True)
     #measure the time between bursts, this is the time between 3's in the labeled isi
@@ -196,14 +270,21 @@ def preceeding_sil_per_event_len(isi, event_len_bins=np.arange(0, 6), silence=3)
     return event_len_burst_times, event_len_bins
 
 def prob_burst_per_isi(isi, bins=np.logspace(0,5), min_isi=3):
-    """
-    Computes the probability of a burst occuring after each isi. This is the probability of a burst occuring after each isi.
-    takes:
-        isi: the isi array in ms
-        bins: the bins to use for the isi
-        min_isi: the minimum isi to use for the probability
-    returns:
-        results: the probability of a burst occurring after each isi
+    """Probability of a burst occurring after each ISI bin.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    bins : numpy.ndarray, optional
+        ISI bins, by default ``np.logspace(0, 5)``.
+    min_isi : float, optional
+        Minimum silence (ms) defining a burst, by default 3.
+
+    Returns
+    -------
+    numpy.ndarray
+        Burst probability per ISI bin.
     """
     results = np.zeros(len(bins))
     labeled_isi, bursts, interburst = filter_bursts(isi, sil=min_isi, label_sil=False) # here we want to be unfiltered, so we set the threshold to min_isi
@@ -217,6 +298,7 @@ def prob_burst_per_isi(isi, bins=np.logspace(0,5), min_isi=3):
     return results
 
 def tonic_hist(isi):
+    """Normalized histogram of tonic (non-burst) pre-ISIs, plus the raw values."""
     train_ = build_n_train(isi)
     less_ = np.logical_and(train_[:,0]>=6,train_[:,1]>=6)
     bins = np.logspace(0,4)
@@ -250,17 +332,28 @@ def _bin_counts(spike_times, bins, binsize):
     return counts[:-1]  # drop sentinel bin
 
 def binary_spike_train(TIME, binsize=5, bins=None, end=None, binary=True):
-    """ Returns a binary spike train of the given spike times. For mulitple spikes in a bin, the default is to set to 1, but can be changed to count the number of spikes (binary=False).
-    Bins are treated as histogram edges (N edges -> N-1 counts), using [left, right) convention via np.histogram.
-    takes:
-        TIME: list of of spike times (in seconds)
-        binsize: the size of the bins (in seconds)
-        end: the end time of the simulation (in seconds)
-        bins: the bins to use for the histogram (edge array, not left-edges)
-        binary: whether to return a binary spike train or a count of spikes
-    returns:
-        hist: the binary spike train (length len(bins)-1)
-        bins: the bin edges used
+    """Binarize (or bin-count) spike times.
+
+    Bins are treated as histogram edges (N edges -> N-1 counts), using
+    [left, right) convention via ``np.histogram``.
+
+    Parameters
+    ----------
+    TIME : numpy.ndarray
+        Spike times, in seconds.
+    binsize : float, optional
+        Bin width in seconds, by default 5.
+    bins : numpy.ndarray, optional
+        Explicit bin edges; overrides ``binsize``/``end``.
+    end : float, optional
+        End time (s); defaults to last spike + ``binsize``.
+    binary : bool, optional
+        Clip counts to 0/1 (True) or keep counts (False), by default True.
+
+    Returns
+    -------
+    tuple
+        ``(hist, bins)``: the binary/count train and the bin edges used.
     """
     if end is None:
         end = TIME[-1] + binsize
@@ -272,14 +365,24 @@ def binary_spike_train(TIME, binsize=5, bins=None, end=None, binary=True):
     return hist, bins
 
 def binned_fr(spike_times, end_time, binsize=0.5, bins=None):
-    """ Returns the binned firing rate of a single neuron. Spike times can either be a list of spike times or a list of spike trains.
-    takes:
-        spike_times: list of of spike times (in seconds)
-        end_time: the end time of the simulation (in seconds)
-        binsize: the size of the bins (in seconds)
-    returns:
-        binned_isi_hz: the binned firing rate of the neuron
-        bins: the bins used for the binned firing rate
+    """Binned firing rate of a single neuron (or list of trains).
+
+    Parameters
+    ----------
+    spike_times : numpy.ndarray or list of numpy.ndarray
+        Spike times (s), or list of spike trains.
+    end_time : float
+        End time of the recording (s).
+    binsize : float, optional
+        Bin width in seconds, by default 0.5.
+    bins : numpy.ndarray, optional
+        Explicit left-edge bin positions; overrides ``binsize``.
+
+    Returns
+    -------
+    tuple
+        ``(binned_fr_hz, bins)``: firing rate per bin (Hz; 2-D when multiple
+        trains given) and the bins used.
     """
     if bins is None:
         bins = np.arange(0, end_time, binsize)
@@ -313,16 +416,28 @@ def binned_fr(spike_times, end_time, binsize=0.5, bins=None):
 
 
 def binned_fr_pop(spike_times, end_time, popsize=None, bins=None, binsize=0.5):
-    """ Returns the binned firing rate of a population of neurons. Computes per-unit
-    firing rate via binned_fr then averages across units.
-    takes:
-        spike_times: list of spike times or list of spike trains (in seconds)
-        end_time: the end time of the simulation (in seconds)
-        popsize: the number of neurons in the population (default: all units)
-        binsize: the size of the bins (in seconds)
-    returns:
-        binned_isi_hz: the mean binned firing rate across the population
-        bins: the bins used for the binned firing rate
+    """Mean binned firing rate across a population of neurons.
+
+    Computes per-unit rates via the shared binning path, then averages across
+    units; silent neurons contribute 0 Hz.
+
+    Parameters
+    ----------
+    spike_times : list of numpy.ndarray
+        Spike trains, times in seconds.
+    end_time : float
+        End time of the recording (s).
+    popsize : int, optional
+        Number of units; defaults to ``len(spike_times)``.
+    bins : numpy.ndarray, optional
+        Explicit left-edge bin positions; overrides ``binsize``.
+    binsize : float, optional
+        Bin width in seconds, by default 0.5.
+
+    Returns
+    -------
+    tuple
+        ``(mean_fr_hz, bins)``: population-mean rate per bin and the bins used.
     """
     spike_times = cast_backend_spk(spike_times)
     if popsize is None:
@@ -343,11 +458,19 @@ def binned_fr_pop(spike_times, end_time, popsize=None, bins=None, binsize=0.5):
     return binned_isi_hz, bins
 
 def equal_ar_size_from_list(isi_list, padding=np.nan):
-    """ Takes an array of arrays, and pads them to be the same size. This is used for the joint-ISI plots.
-    takes:
-        isi_list: the isi array in ms
-    returns:
-        new_list: the isi array with the same size arrays
+    """Pad a list of 1-D arrays to equal length and stack them.
+
+    Parameters
+    ----------
+    isi_list : list of numpy.ndarray
+        Arrays to pad (e.g. ISI trains in ms).
+    padding : float or callable, optional
+        Padding value, or a function of each array, by default NaN.
+
+    Returns
+    -------
+    numpy.ndarray
+        Stacked array of shape ``(len(isi_list), max_len)``.
     """
     if np.isscalar(padding):
         call_pad = False
@@ -361,13 +484,18 @@ def equal_ar_size_from_list(isi_list, padding=np.nan):
     return np.vstack(new_list)
 
 def save_spike_train(isi, n=500, rand_num=30, filename='spike_trains.csv'):
-    """ Saves a random sample of spike trains from the isi array.
-    takes:
-        isi: the isi array in ms
-        n: the number of spike trains to sample
-        rand_num: the number of spikes to sample from each spike train
-    returns:
-        isi_out: the sampled spike trains
+    """Save a random sample of spike trains to CSV.
+
+    Parameters
+    ----------
+    isi : list
+        Spike trains (Brian2 Quantities, seconds).
+    n : int, optional
+        Upper bound of the unit index range sampled, by default 500.
+    rand_num : int, optional
+        Number of trains to sample, by default 30.
+    filename : str, optional
+        Output CSV path.
     """
 
     units_index = np.random.randint(0,n, rand_num)
@@ -379,6 +507,7 @@ def save_spike_train(isi, n=500, rand_num=30, filename='spike_trains.csv'):
     np.savetxt(f"{filename}", isi_out.T, fmt='%.18f', delimiter=',')
 
 def save_spike_train_col(isi, filename='spike_trains_col.csv'):
+    """Save spike trains to CSV, one column per train."""
     train = isi.i
     time = isi.t
     isi_out = np.vstack((train, time))
@@ -386,20 +515,33 @@ def save_spike_train_col(isi, filename='spike_trains_col.csv'):
 
 
 def filter_bursts(isi, sil=25, burst=8, intraburst=25, label_sil=False, binary=False, only_initial=False):
-    """ Filters the bursts, and 'tonic' spiking of the the given isi array. labelling the spike train where appropriate. Default values are
-    from the Ichiyama et al. 2021 paper. Advanced method allows for an exponeniatal growth of the intraburst time, but this is not
-    implemented yet.
-    takes:
-        isi: the isi array in ms
-        sil: the silence time (ms)
-        burst: the burst time (ms)
-        intraburst: the intraburst time (ms)
-        label_sil: whether to label the silence as part of the burst or not. the silence will not be included in the bursts list either way
-        binary: whether to return a binary labeled isi array or not
-    returns:
-        labeled_isi: the isi array with 0 for non-burst, 1 for burst, 2 for intraburst
-        bursts: a list of bursts
-        non_burst: a list of non-burst spikes
+    """Label bursts, intraburst, and tonic spikes in an ISI train.
+
+    Default thresholds follow Ichiyama et al. 2021.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    sil : float, optional
+        Minimum pre-burst silence (ms), by default 25.
+    burst : float, optional
+        Maximum intra-burst ISI at burst onset (ms), by default 8.
+    intraburst : float, optional
+        Maximum ISI continuing a burst (ms), by default 25.
+    label_sil : bool, optional
+        Label the pre-burst silence (as 3), by default False.
+    binary : bool, optional
+        Collapse labels to 0/1, by default False.
+    only_initial : bool, optional
+        With ``binary``, keep only initial burst spikes, by default False.
+
+    Returns
+    -------
+    tuple
+        ``(labeled_isi, bursts, non_burst)``: label array (0 none, 1 burst,
+        2 intraburst, 3 silence), list of burst ISI arrays, and the non-burst
+        ISIs.
     """
     n_train = build_n_train(isi, 2)
     silences_ind = np.where(np.logical_and(n_train[:,0]>=sil, n_train[:,1]<=burst))[0] #intial burst should have a silence of sil ms, and a burst of burst ms
@@ -429,18 +571,24 @@ def filter_bursts(isi, sil=25, burst=8, intraburst=25, label_sil=False, binary=F
     return labeled_isi, bursts, non_burst
 
 def filter_tonic(isi, sil=25, burst=8, intraburst=50):
-    """ Filters out bursts and intrabursts, leaving only 'tonic' spikes. This is the opposite of filter_bursts, and 
-    is a bit of a hack. The criteria is that the isi before and after the spike is greater than the intraburst time.
-    takes:
-        isi: the isi array in ms
-        sil: the silence time (ms)
-        burst: the burst time (ms)
-        intraburst: the intraburst time (ms)
-    returns:
-        labeled_isi: the isi array with 0 for non-burst, 1 for burst, 2 for intraburst
-        bursts: a list of bursts
-        non_burst: a list of non-burst spikes
+    """Label tonic spikes (ISIs above threshold on both sides), excluding bursts.
 
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    sil : float, optional
+        Minimum pre-burst silence (ms), by default 25.
+    burst : float, optional
+        Maximum burst-onset ISI (ms), by default 8.
+    intraburst : float, optional
+        Minimum ISI on both sides for a tonic spike (ms), by default 50.
+
+    Returns
+    -------
+    tuple
+        ``(labeled_isi, tonic_spikes, non_tonic)``: label array (1 = tonic),
+        the tonic ISIs, and everything else.
     """
 
     #first we actually need to find the bursts
@@ -477,13 +625,7 @@ STATE_DICT_NEW = {
     3: 'burst',}
 
 def state_to_str(state, Label_Dict=STATE_DICT_NEW):
-    """
-    Converts the state to a string.
-    takes:
-        state: the state to convert
-    returns:
-        state_str: the string of the state
-    """
+    """Convert integer state label(s) to string(s) via ``Label_Dict``."""
     if isinstance(state, int):
         return Label_Dict[state]
     elif isinstance(state, np.ndarray):
@@ -492,13 +634,7 @@ def state_to_str(state, Label_Dict=STATE_DICT_NEW):
         raise Exception("State must be an int or numpy array")
     
 def state_to_int(state, Label_Dict=STATE_DICT_NEW):
-    """
-    Converts the state to an int.
-    takes:
-        state: the state to convert
-    returns:
-        state_int: the int of the state
-    """
+    """Convert string state label(s) to integer(s) via ``Label_Dict``."""
     if isinstance(state, str):
         return list(Label_Dict.keys())[list(Label_Dict.values()).index(state)]
     elif isinstance(state, np.ndarray):
@@ -508,28 +644,46 @@ def state_to_int(state, Label_Dict=STATE_DICT_NEW):
 
 def compute_states(isi, spike_train=None, sil=25, burst=8, intraburst=25, tonic_state_thres = 2, burst_state_thres = 0.05,
                 bins=None, binwidth=3000, rolling_mean=True, binary=True, bin_signal_kwargs={'bin_func':np.sum, "lags": 1*1000}, rm_kwargs={'window_n': 3, 'padding': np.nanmean}):
-    """
-    Computes the states of the ISI array, using the filter_bursts and filter_tonic functions. Returns the "states" in the context of the Ichiyama
-    et al 2021. and Mestern et al. 2025 (in prep) papers. The states are: tonic, burst, intraburst, and unclassified. The states are computed using the
-    filter_bursts and filter_tonic functions. The states are then binned using the bin_signal function. The bins are by default 3000 ms, but can be
-    changed. The binning is done using a rolling mean, but this can be changed.
-    takes:
-        isi: the isi array in ms (1D array of [n_spikes])  
-        sil: the silence time (ms)  
-        burst: the burst time (ms)  
-        intraburst: the intraburst time (ms)  
-        tonic_state_thres: the threshold for the tonic state.  
-        burst_state_thres: the threshold for the burst state  
-        bins: the bins to bin the signal into (1D array of [n_bins]) in ms  
-        binwidth: the width of the bins in (ms)  
-        rolling_mean: whether to use a rolling mean or not  
-        binary: whether to return a binary labeled isi array or not  
-        rm_kwargs: kwargs for the rolling mean function  
-    returns:
-        binned_states: the binned labels (1D array of [n_bins]), 0 is unclassified, 1 is tonic, 2 is intraburst, 3 is burst
-        binned_burst: the binned burst signal (1D array of [n_bins])  
-        binned_tonic: the binned tonic signal (1D array of [n_bins])  
+    """Classify binned firing into quiet/tonic/mix/burst states.
 
+    Follows Ichiyama et al. 2021 and Mestern et al. 2025 (in prep): labels
+    bursts and tonic spikes, bins the label signals, and thresholds the binned
+    rates into states.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms, shape ``(n_spikes,)``.
+    spike_train : numpy.ndarray, optional
+        Absolute spike times (ms); computed from ``isi`` when None.
+    sil : float, optional
+        Minimum pre-burst silence (ms), by default 25.
+    burst : float, optional
+        Maximum burst-onset ISI (ms), by default 8.
+    intraburst : float, optional
+        Maximum intra-burst ISI (ms), by default 25.
+    tonic_state_thres : float, optional
+        Tonic rate threshold (Hz), by default 2.
+    burst_state_thres : float, optional
+        Burst rate threshold (Hz), by default 0.05.
+    bins : numpy.ndarray, optional
+        Bin edges (ms); generated from ``binwidth`` when None.
+    binwidth : float, optional
+        Bin width in ms, by default 3000.
+    rolling_mean : bool, optional
+        Smooth binned rates with a rolling mean, by default True.
+    binary : bool, optional
+        Unused, by default True.
+    bin_signal_kwargs : dict, optional
+        Extra kwargs for :func:`bin_signal`.
+    rm_kwargs : dict, optional
+        Extra kwargs for :func:`rolling_window`.
+
+    Returns
+    -------
+    tuple
+        ``(state, binned_burst, binned_tonic)``: integer state per bin
+        (0 quiet, 1 tonic, 2 mix, 3 burst) and the binned burst/tonic rates.
     """
     if bins is None:
         bins = np.arange(0, np.max(np.cumsum(isi)), binwidth)
@@ -631,25 +785,36 @@ def rolling_window(X, Y, window_n, padding='same'):
 
 
 def bin_signal(X, Y, bins=None, bin_func=np.nanmean, padding='same', lags=None):
-    """Bin a signal Y sampled at positions X into discrete bins.
+    """Bin a signal ``Y`` sampled at positions ``X`` into discrete bins.
 
     Bins are specified as left-edges; each bin spans [left, right). The output
-    has len(bins) values — one per left-edge. The last bin is synthesized as
-    [bins[-1], bins[-1] + dt) where dt = bins[-1] - bins[-2].
+    has ``len(bins)`` values, one per left-edge; the last bin is synthesized
+    as ``[bins[-1], bins[-1] + dt)`` with ``dt = bins[-1] - bins[-2]``.
 
-    takes:
-        X: 1D array of sample positions (same units as bins)
-        Y: 1D array of signal values corresponding to X
-        bins: 1D array of left-edge bin positions (default: auto from X range)
-        bin_func: aggregation function per bin (e.g. np.sum, np.nanmean).
-                  If None, returns raw Y values per bin as a list of arrays.
-        padding: edge-padding strategy ('same', callable, or scalar). Only
-                 applied when bin_func is np.nanmean.
-        lags: if not None, each bin is expanded by +/- lags, creating
-              overlapping windows. Default None (no overlap).
-    returns:
-        bins: the original left-edge bin array (unmodified)
-        Y_: binned values — 1D array if bin_func is set, else list of arrays
+    Parameters
+    ----------
+    X : numpy.ndarray
+        Sample positions (same units as ``bins``).
+    Y : numpy.ndarray
+        Signal values corresponding to ``X``.
+    bins : numpy.ndarray, optional
+        Left-edge bin positions; auto-generated from the ``X`` range when
+        None.
+    bin_func : callable, optional
+        Aggregation per bin (e.g. ``np.sum``, ``np.nanmean``); if None, raw
+        per-bin values are returned as a list of arrays.
+    padding : {'same', 'edge'} or float or callable, optional
+        Edge-padding strategy; only applied when ``bin_func`` is
+        ``np.nanmean``, by default 'same'.
+    lags : float, optional
+        Expand each bin by +/- ``lags``, creating overlapping windows,
+        by default None.
+
+    Returns
+    -------
+    tuple
+        ``(bins, Y_)``: the original left-edge bins and the binned values
+        (1-D array when ``bin_func`` is set, else list of arrays).
     """
     if bins is None:
         bins = np.arange(np.min(X), np.max(X)+0.1, 0.1)
@@ -740,14 +905,22 @@ def bin_ISI_backfill(X, Y, bins=None, bin_func=np.nanmean, padding='same'):
 
 
 def statistic_spikes(spikes, stat_fun=np.mean, window=10):
-    """ Computes statsicis of the provided spike trains. This is used for the CV2 and ISI CV2 plots. as well as the rolling fr
-    takes:
-        spikes: the spike trains to compute the statistics from (in seconds)
-        stat_fun: the statistic to compute
-        window: the window to use for the rolling window
-    returns:
-        bins: the bins used for the rolling window
-        cv2_: the computed statistic
+    """Rolling-window statistic (e.g. CV2, rate) over each spike train, binned in time.
+
+    Parameters
+    ----------
+    spikes : list of numpy.ndarray
+        Spike trains, times in seconds.
+    stat_fun : callable, optional
+        Statistic applied per rolling window, by default ``np.mean``.
+    window : int, optional
+        Rolling window length (in ISIs), by default 10.
+
+    Returns
+    -------
+    tuple
+        ``(bins, stat)``: time bins and the per-unit binned statistic,
+        shape ``(n_units, n_bins)``.
     """
     spikes = cast_backend_spk(spikes)
     cv2_ = []
@@ -801,6 +974,7 @@ def build_networkx_graph(EI_Conn, IE_Conn, N=1000, I_strt_idx=500):
 
 
 def build_kde(isi_corr):
+    """Gaussian KDE over a log10-transformed joint ISI array."""
     isi_corr = np.log10(isi_corr)[:-1]
     unit_kde = stats.gaussian_kde(isi_corr.T)
     return unit_kde
@@ -809,19 +983,31 @@ def build_kde(isi_corr):
 # Functions to plot isi trains in various manners
 
 def plot_patterns(spikes, unit_idx=1, n=500, rand_num=500, figsize=(25,5), fig_num=7, colour=True, random=True):
-    """Plots the ISI patterns for a given unit. As presented in Ichiyama et al. 2021
-     If n is greater than 1, then it will plot n random units, if random is set to false, then it will plot the first n units
-    takes:
-        spikes: the spike trains to plot (in seconds)  
-        unit_idx: the unit to plot  
-        n: the number of units to plot  
-        rand_num: the number of spikes to plot  
-        figsize: the figure size  
-        fig_num: the figure number  
-        colour: whether to colour the spikes or not  
-        random: whether to plot random units or not  
-    returns:
-        fig: the figure object  
+    """Plot ISI-over-time patterns per unit, as in Ichiyama et al. 2021.
+
+    Parameters
+    ----------
+    spikes : list of numpy.ndarray
+        Spike trains, times in seconds.
+    unit_idx : int, optional
+        Unit to plot when plotting a single unit, by default 1.
+    n : int, optional
+        Number of units (or upper index bound when sampling), by default 500.
+    rand_num : int, optional
+        Number of random units sampled, by default 500.
+    figsize : tuple, optional
+        Figure size.
+    fig_num : int, optional
+        Figure number, by default 7.
+    colour : bool, optional
+        Colored (True) or grey (False) markers, by default True.
+    random : bool, optional
+        Sample random units (True) or take the first ones (False).
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The figure plotted into.
     """
     spikes = cast_backend_spk(spikes)
     fig = plt.figure(fig_num,  figsize=figsize )
@@ -849,16 +1035,27 @@ def plot_patterns(spikes, unit_idx=1, n=500, rand_num=500, figsize=(25,5), fig_n
 
 
 def plot_xy(isiarray, lwl_bnd=0, up_bnd=4, fignum=2, color='k', alpha=0.05):
-    """Plots the joint-ISI plot for a given unit. As presented in Ichiyama et al. 2021
-    takes:
-        isiarray: the isi array to plot (in ms)
-        lwl_bnd: the lower bound for the plot
-        up_bnd: the upper bound for the plot
-        fignum: the figure number
-        color: the color of the plot
-        alpha: the alpha of the plot
-    returns:
-        fig: the figure object
+    """Joint-ISI (pre vs post) scatter plot on log axes, as in Ichiyama et al. 2021.
+
+    Parameters
+    ----------
+    isiarray : numpy.ndarray
+        2-D ISI array (ms), e.g. from :func:`build_n_train`.
+    lwl_bnd : float, optional
+        Log10 lower axis bound, by default 0.
+    up_bnd : float, optional
+        Log10 upper axis bound, by default 4.
+    fignum : int, optional
+        Figure number, by default 2.
+    color : str, optional
+        Marker color, by default 'k'.
+    alpha : float, optional
+        Marker alpha, by default 0.05.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The figure plotted into.
     """
     plt.figure(fignum, figsize=(10,10))
     if isiarray.shape[0] > 0:
@@ -872,6 +1069,7 @@ def plot_xy(isiarray, lwl_bnd=0, up_bnd=4, fignum=2, color='k', alpha=0.05):
     return plt.gcf()
 
 def plot_isi_hist(ISI, fignum=99):
+    """Plot a log-binned ISI histogram."""
     log_bins = np.logspace(0,4)
     plt.figure(fignum)
     plt.clf()
@@ -880,6 +1078,7 @@ def plot_isi_hist(ISI, fignum=99):
     plt.title("Network isi Dist")
     
 def plot_intra_burst(isi, fignum=100, low_cut=10):
+    """Plot the pre-burst (inter-burst) interval histogram; returns the normalized histogram."""
     intra_burst, pre_burst = inter_burst_hist(isi, low_cut=low_cut)
     log_bins = np.logspace(0,4)
     plt.figure(fignum)
@@ -890,6 +1089,32 @@ def plot_intra_burst(isi, fignum=100, low_cut=10):
     return intra_burst
 
 def plot_switching_units(isi, switch, num, burst_thres=0.2, tonic_thres=0.1, n=500, figsize=(25,5), colour=True):
+    """Plot units that switch from bursting to tonic firing around time ``switch``.
+
+    Parameters
+    ----------
+    isi : list
+        Spike trains (Brian2 Quantities, seconds).
+    switch : float
+        Time (s) splitting the burst and tonic epochs.
+    num : int
+        Number of qualifying units to plot.
+    burst_thres : float, optional
+        Minimum burst index before the switch, by default 0.2.
+    tonic_thres : float, optional
+        Maximum burst index after the switch, by default 0.1.
+    n : int, optional
+        Number of units scanned, by default 500.
+    figsize : tuple, optional
+        Figure size per unit.
+    colour : bool, optional
+        Unused, by default True.
+
+    Returns
+    -------
+    int
+        Number of units passing both thresholds.
+    """
     units_index = np.arange(n)
     good_units = []
     for x in units_index:
@@ -933,13 +1158,17 @@ def _checklen(data):#length check for cv2 and lv, as they require at least 3 dat
         return True
 
 def ecv2(isi):
-    """
-        Calculates the coefficient of variation of the ISI. This is a proxy function for the elephant function.
-        takes:
-            isi: the isi array in ms
-        returns:
-            cv2_: the coefficient of variation of the isi
-        
+    """CV2 of the ISI train; proxy for ``elephant.statistics.cv2``.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray or list of numpy.ndarray
+        ISI train(s), in ms.
+
+    Returns
+    -------
+    float or list of float
+        CV2 per train; NaN for trains with fewer than 2 ISIs.
     """
     isi = cast_backend_spk(isi)
     cv2_ = []
@@ -957,6 +1186,10 @@ def ecv2(isi):
     return cv2_
 
 def elv(isi):
+    """Local variation (Lv) of the ISI train; proxy for ``elephant.statistics.lv``.
+
+    Returns NaN for trains with fewer than 2 ISIs.
+    """
     isi = cast_backend_spk(isi)
     lv_ = []
     if len(np.array(isi, dtype=object).shape) > 1:
@@ -973,6 +1206,10 @@ def elv(isi):
     return lv_
 
 def elvr(isi, r=5*pq.ms):
+    """Revised local variation (LvR) of the ISI train; proxy for ``elephant.statistics.lvr``.
+
+    Returns NaN for trains with fewer than 2 ISIs.
+    """
     isi = cast_backend_spk(isi)
     lv_ = []
     if len(np.array(isi, dtype=object).shape) > 1:
@@ -989,12 +1226,7 @@ def elvr(isi, r=5*pq.ms):
     return lv_
 
 def pcv2(isi):
-    """
-        Calculates the pointwise CV2 of the ISI
-        takes:
-            isi: the isi array in ms
-        returns:
-        """
+    """Pointwise CV2 of an ISI train (ms): per-ISI-pair local variability."""
     
     def _inner_cv2(a):
         numer = 2*np.abs(a[1:] - a[:-1])
@@ -1279,42 +1511,55 @@ def _strong_core(spike_times_s, epochs, dt_s, l_max, min_words):
 def strong_entropy_rate(spike_times_s, epochs, dt_s, n_jackknife=0,
                         l_max=None, min_words=16):
     """Shannon entropy rate S(dt) of a spike train (bits/s), direct method of
-    Strong et al. 1998 [1].
+    Strong et al. 1998 [1]_.
 
-    Pipeline (equation numbers refer to [1]):
-      1. bin spikes at resolution dt into count letters, per epoch
-      2. sliding words of L letters (T = L*dt), L = 1..l_max
-      3. naive word entropy (Eq. 1) extrapolated to infinite data size
-         (Eq. 3; fractions N, N/2, N/4 per the QE convention of [2])
-      4. keep T where the estimate stays above the Ma coincidence bound
-         (Eq. 5, [3]) and words are adequately sampled ([2])
-      5. extrapolate S(T)/T vs 1/T to the extensive limit (Eq. 6);
-         the intercept is S(dt) in bits/s, SE from the fit covariance
-      6. report the Eq. 7 derivative upper bound ("plateau") and Ma lower
-         bound as consistency checks (valid results satisfy Ma <= S <= plateau)
+    Pipeline (equation numbers refer to [1]_):
 
-    takes:
-        spike_times_s: 1D array of absolute spike times in SECONDS
-        epochs: list of (t_start, t_end) tuples in seconds; only spikes inside
-                are analysed, words never span epoch boundaries
-        dt_s: time resolution dt in seconds (e.g. 0.003 for 3 ms as in [1])
-        n_jackknife: if >0 and >=2 epochs, run up to n_jackknife
-                     leave-one-epoch-out folds and report the jackknife SE of
-                     S(dt) (resampling error bars per [4], their ref. 29)
-        l_max: maximum word length in letters (default 25)
-        min_words: minimum word count required at a given T (quarters of the
-                   data must remain estimable for Eq. 3)
-    returns:
-        res: dict with
-          'summary': {S_bps, S_bps_se, S_bps_jk_se, S_bits_per_spike,
-                      plateau_upper_bound_bps, ma_lower_bound_bps,
-                      ma_consistent, n_spikes, duration_s, K_max,
-                      multi_spike_bin_frac, K_warn, reason}
-          (all summary keys are duplicated at the top level of res)
-          'T_s': word window lengths T (s); 'S_T': size-extrapolated word
-          entropies S(T) (bits); 'S_T_naive', 'ma_bps_T', 'usable_T',
-          'fit_coef', 'dt_s': diagnostics for plot_strong_diagnostic.
-        Never raises on sparse data: S_bps is NaN and 'reason' explains why.
+    1. bin spikes at resolution dt into count letters, per epoch
+    2. sliding words of L letters (T = L*dt), L = 1..l_max
+    3. naive word entropy (Eq. 1) extrapolated to infinite data size
+       (Eq. 3; fractions N, N/2, N/4 per the QE convention of [2]_)
+    4. keep T where the estimate stays above the Ma coincidence bound
+       (Eq. 5, [3]_) and words are adequately sampled ([2]_)
+    5. extrapolate S(T)/T vs 1/T to the extensive limit (Eq. 6);
+       the intercept is S(dt) in bits/s, SE from the fit covariance
+    6. report the Eq. 7 derivative upper bound ("plateau") and Ma lower
+       bound as consistency checks (valid results satisfy Ma <= S <= plateau)
+
+    Parameters
+    ----------
+    spike_times_s : numpy.ndarray
+        Absolute spike times, in seconds.
+    epochs : list of tuple
+        ``(t_start, t_end)`` pairs in seconds; only spikes inside are
+        analysed, and words never span epoch boundaries.
+    dt_s : float
+        Time resolution dt in seconds (e.g. 0.003 for 3 ms as in [1]_).
+    n_jackknife : int, optional
+        If > 0 and >= 2 epochs, run up to this many leave-one-epoch-out folds
+        and report the jackknife SE of S(dt) ([4]_, their ref. 29).
+    l_max : int, optional
+        Maximum word length in letters, by default 25.
+    min_words : int, optional
+        Minimum word count required at a given T (quarters of the data must
+        remain estimable for Eq. 3), by default 16.
+
+    Returns
+    -------
+    dict
+        ``'summary'`` with S_bps, S_bps_se, S_bps_jk_se, S_bits_per_spike,
+        plateau/Ma bounds, consistency flags, spike counts, and ``'reason'``
+        (all duplicated at the top level), plus diagnostics ``'T_s'``,
+        ``'S_T'``, ``'S_T_naive'``, ``'ma_bps_T'``, ``'usable_T'``,
+        ``'fit_coef'``, ``'dt_s'`` for :func:`plot_strong_diagnostic`. Never
+        raises on sparse data: S_bps is NaN and ``'reason'`` explains why.
+
+    References
+    ----------
+    .. [1] Strong et al. 1998, Phys. Rev. Lett. 80, 197.
+    .. [2] Panzeri & Treves style quadratic-extrapolation convention.
+    .. [3] Ma 1981 coincidence bound.
+    .. [4] Resampling error bars, see refs. within Strong et al.
     """
     epochs = [tuple(e) for e in epochs]
     res = _strong_core(spike_times_s, epochs, dt_s, l_max, min_words)
@@ -1338,17 +1583,26 @@ def strong_entropy_rate(spike_times_s, epochs, dt_s, n_jackknife=0,
 
 
 def plot_strong_diagnostic(res, ax=None, title=None):
-    """Diagnostic plot for strong_entropy_rate: S(T)/T vs 1/T with the Eq. 6
-    linear extrapolation [1] (cf. [1] Fig. 3). Filled markers = usable T;
-    open markers = T rejected by the Ma-bound / sampling criteria; dotted
-    line = Ma lower bound at the largest usable T; dashed line = Eq. 7
-    plateau upper bound.
-    takes:
-        res: output dict of strong_entropy_rate
-        ax: matplotlib axis (default: current axis)
-        title: optional axis title
-    returns:
-        ax: the axis plotted into
+    """Diagnostic plot for :func:`strong_entropy_rate`: S(T)/T vs 1/T.
+
+    Shows the Eq. 6 linear extrapolation (cf. Strong et al. Fig. 3). Filled
+    markers = usable T; open markers = T rejected by the Ma-bound / sampling
+    criteria; dotted line = Ma lower bound at the largest usable T; dashed
+    line = Eq. 7 plateau upper bound.
+
+    Parameters
+    ----------
+    res : dict
+        Output of :func:`strong_entropy_rate`.
+    ax : matplotlib.axes.Axes, optional
+        Axis to plot into; defaults to the current axis.
+    title : str, optional
+        Axis title.
+
+    Returns
+    -------
+    matplotlib.axes.Axes
+        The axis plotted into.
     """
     if ax is None:
         ax = plt.gca()

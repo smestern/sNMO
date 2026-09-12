@@ -1,9 +1,11 @@
 /output/
-/sbi-logs/
-/__pycache__/
+sbi-logs/
+__pycache__/
+joblib/
 /tmp/
 /.ipynb_checkpoints/
 /sNMO.egg-info/
+/build/
 *.ipynb
 *.pyc
 *.npy

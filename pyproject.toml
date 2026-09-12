@@ -16,6 +16,7 @@ keywords = ["neuroscience", "neuron", "model", "optimization", "patch-clamp", "b
 
 dependencies = [
     "Brian2>=2.5.4",
+    "bayesian-optimization<2",  # nevergrad<=1.0.x imports UtilityFunction, removed in 2.0
     "elephant>=1.0.0",
     "joblib>=1.2.0",
     "matplotlib>=3.7.2",
@@ -43,6 +44,10 @@ ax = [
 dev = [
     "pytest",
     "flake8",
+]
+docs = [
+    "sphinx>=7.0",
+    "furo",
 ]
 
 [tool.setuptools.dynamic]

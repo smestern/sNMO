@@ -1,6 +1,9 @@
+"""Script to find the current-injection amplitudes shared across NWB files.
 
-from loadNWB import *
-from utils import *
+Useful for selecting a common stimulus set before batch fitting.
+"""
+from .utils.loadNWB import *
+from .utils import *
 import os
 import glob
 import pandas as pd
@@ -8,12 +11,12 @@ from scipy import stats
 from multiprocessing import freeze_support
 from joblib import Parallel, delayed
 import numpy as np
-from utils import *
 parallel = False
 
 
 
 def fit_cell(fp):
+    """Return the per-sweep injected current (pA) at t = 1 s for one NWB file."""
     cell_id = fp.split("\\")[-1].split(".")[0]
     realX, realY, realC,_ = loadNWB(fp, old=False)
     idx_stim = np.argmin(np.abs(realX - 1))
@@ -21,6 +24,7 @@ def fit_cell(fp):
     return current_out
 
 def all_in(ar2, ar1):
+    """True if every element of ``ar1`` is present in ``ar2``."""
     ret = False
     in1d = np.in1d(ar1, ar2)
     if np.all(in1d):
@@ -29,6 +33,7 @@ def all_in(ar2, ar1):
 
 
 def main():
+    """Scan NWB files and report the most common current-injection sets."""
     _dir = os.path.dirname(__file__)
     _path = glob.glob(_dir + '//..//NWB_with_stim//macaque//v1//*.nwb')
     file_id =[]

@@ -1,3 +1,10 @@
+"""Spike-train distance metrics.
+
+Mostly time-independent distances between spike trains based on their
+inter-spike-interval (ISI) distributions: earth mover's / Wasserstein
+distances (via POT), sliced Wasserstein, KDE overlap, and KS statistics.
+Spike times are expected in seconds; ISIs are computed in ms internally.
+"""
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy import stats
@@ -29,17 +36,25 @@ TEMPORAL_DIST_ALGO = 2 #give the default distance algorithm to use for temporal 
 #% Earth Movers Distance %#
 
 def emd_pdist_spk(spike_trains, nD=1, temporal=False, njobs=1, **kwargs):
-    """
-    This is the earth movers distance between all pairs of spike trains
-    this function takes a list of spike trains and returns the emd between all pairs of spike trains
-    takes:
-        spike_trains: list of spike trains (in seconds)
-        nD: dimension of the joint isi distribution
-        temporal: whether to use the temporal version of the emd
-        njobs: number of jobs to use for parallelization
-        kwargs: kwargs to pass to the emd_spk_isi_dist function, or the internal ot.solve function
-    returns:
-        cdmat: the distance matrix between all pairs of spike trains
+    """Pairwise earth mover's distance between spike trains.
+
+    Parameters
+    ----------
+    spike_trains : list of numpy.ndarray
+        Spike trains, times in seconds.
+    nD : int, optional
+        Dimension of the joint ISI distribution, by default 1.
+    temporal : bool, optional
+        Use the temporally resolved EMD variant, by default False.
+    njobs : int, optional
+        Number of parallel jobs, by default 1.
+    **kwargs
+        Passed to :func:`emd_spk_isi_dist` or the internal ``ot.solve`` call.
+
+    Returns
+    -------
+    numpy.ndarray
+        Distance matrix of shape ``(n_trains, n_trains)``.
     """
     #this is the earth movers distance between all pairs of spike trains
     #this function takes a list of spike trains and returns the emd between all pairs of spike trains
@@ -61,16 +76,26 @@ def emd_pdist_spk(spike_trains, nD=1, temporal=False, njobs=1, **kwargs):
     return cdmat
 
 def emd_pdist_spk_temporal(spike_trains, nD=1, njobs=1, **kwargs):
-    """
-    This is the earth movers distance between all pairs of spike trains
-    this function takes a list of spike trains and returns the emd between all pairs of spike trains
-    takes:
-        spike_trains: list of spike trains (in seconds)
-        nD: dimension of the joint isi distribution
-        njobs: number of jobs to use for parallelization
-        kwargs: kwargs to pass to the emd_spk_isi_dist function, or the internal ot.solve function
-    returns:
-        cdmat: the distance matrix between all pairs of spike trains
+    """Pairwise, temporally binned earth mover's distance between spike trains.
+
+    Bins the spike trains in time, then computes the EMD between joint ISI
+    distributions within each time bin.
+
+    Parameters
+    ----------
+    spike_trains : list of numpy.ndarray
+        Spike trains, times in seconds.
+    nD : int, optional
+        Dimension of the joint ISI distribution, by default 1.
+    njobs : int, optional
+        Number of parallel jobs, by default 1.
+    **kwargs
+        Passed to :func:`emd_spk_isi_dist`; ``tbin`` sets the time-bin width.
+
+    Returns
+    -------
+    numpy.ndarray
+        Distance matrix of shape ``(n_time_bins, n_trains, n_trains)``.
     """
     #this is the earth movers distance between all pairs of spike trains
     #this function takes a list of spike trains and returns the emd between all pairs of spike trains
@@ -91,17 +116,28 @@ def emd_pdist_spk_temporal(spike_trains, nD=1, njobs=1, **kwargs):
 
 
 def emd_spk_isi_dist(spike_train1, spike_train2, nD=1, temporal=False, empty_dist=1e6, kwargs={} ):
-    """ This is the earth movers distance between two spike trains, 
-    this function takes the two spike trains and returns the emd between their isi distributions.
-    Takes:
-        spike_train1: spike train 1 (in seconds)
-        spike_train2: spike train 2 (in seconds)
-        nD: dimension of the joint isi distribution
-        temporal: whether to use the temporal version of the emd
-        empty_dist: the distance to return if one of the spike trains is empty. Ca
-        kwargs: kwargs to pass to the emd_isi function
-    returns:
-        dist: the wasserstein distance between the two spike trains
+    """Earth mover's distance between the ISI distributions of two spike trains.
+
+    Parameters
+    ----------
+    spike_train1 : numpy.ndarray
+        First spike train, times in seconds.
+    spike_train2 : numpy.ndarray
+        Second spike train, times in seconds.
+    nD : int, optional
+        Dimension of the joint ISI distribution, by default 1.
+    temporal : bool, optional
+        Use the temporally resolved variant (nD >= 2 only), by default False.
+    empty_dist : float or {'inf', 'nan', 'zero'}, optional
+        Distance returned when either train has fewer than ``nD`` ISIs,
+        by default 1e6.
+    kwargs : dict, optional
+        Passed to the underlying distance function (e.g. :func:`emd_isi`).
+
+    Returns
+    -------
+    float
+        Wasserstein distance between the two ISI distributions.
     """
     if nD == 1: #if we are in 1d, we can just use the emd function
         errorFunc = partial(emd_isi, **kwargs)
@@ -136,15 +172,26 @@ def emd_spk_isi_dist(spike_train1, spike_train2, nD=1, temporal=False, empty_dis
 
 
 def isi_swasserstein_2d(isi1, isi2, bin=28, log=True):
-    """Deprecated, now superceeded by isi_wasserstein_dd. 
-    Sliced wasserstein distance between two spike trains. This function takes the two spike trains and returns the emd between their joint ISI distributions.
-    Takes:
-        isi1: isi train 1 (in ms)
-        isi2: isi train 2 (in ms)
-        bin: number of bins in the joint isi distribution
-        log: whether to log transform the isi
-    returns:
-        dist: the wasserstein distance between the two spike trains
+    """Sliced Wasserstein distance between two joint 2-D ISI distributions.
+
+    .. deprecated:: 0.5
+        Superseded by :func:`isi_wasserstein_dd`.
+
+    Parameters
+    ----------
+    isi1 : numpy.ndarray
+        First ISI train, in ms.
+    isi2 : numpy.ndarray
+        Second ISI train, in ms.
+    bin : int, optional
+        Number of bins per axis of the joint ISI histogram, by default 28.
+    log : bool, optional
+        Log10-transform the ISIs first, by default True.
+
+    Returns
+    -------
+    float
+        Sliced Wasserstein distance between the two distributions.
     """
     xbins = np.linspace(0,4,bin+1)
     ybins = np.linspace(0,4,bin+1)
@@ -167,17 +214,35 @@ def isi_swasserstein_2d(isi1, isi2, bin=28, log=True):
 
 
 def  isi_wasserstein_dd(isi1, isi2, n=2, bins=np.linspace(0,4,28), log=True, norm=True, hist=False, dist_metric='sqeuclidean', **kwargs):
-    """ Wasserstein distance between two spike trains. This function takes the two isi trains and returns the emd between their nD joint ISI distributions.
-    Takes:
-        isi1: isi train 1 (in ms)
-        isi2: isi train 2 (in ms)
-        n: dimension of the joint isi distribution
-        bin: number of bins in the joint isi distribution
-        log: whether to log transform the isi
-        norm: whether to normalize the distance matrix
-        hist: whether to use the histogramdd method or the raw ot method
-    returns:
-        dist: the wasserstein distance between the two spike trains
+    """Wasserstein distance between two n-D joint ISI distributions.
+
+    Parameters
+    ----------
+    isi1 : numpy.ndarray
+        First ISI train, in ms.
+    isi2 : numpy.ndarray
+        Second ISI train, in ms.
+    n : int, optional
+        Dimension of the joint ISI distribution, by default 2.
+    bins : int or array-like, optional
+        Number of bins, or explicit bin edges (in log10 ms when ``log``),
+        by default ``np.linspace(0, 4, 28)``.
+    log : bool, optional
+        Log10-transform the ISIs first, by default True.
+    norm : bool, optional
+        Normalize the ground-cost matrix, by default True.
+    hist : bool, optional
+        Solve on binned histograms (``ot.solve``) instead of raw samples
+        (``ot.solve_sample``), by default False.
+    dist_metric : str, optional
+        Ground metric for the cost matrix, by default 'sqeuclidean'.
+    **kwargs
+        Passed to ``ot.solve`` / ``ot.solve_sample``.
+
+    Returns
+    -------
+    float
+        Wasserstein distance between the two distributions.
     """
     if isinstance(bins, int):
         _bins = np.linspace(0,4,bins+1)
@@ -218,29 +283,45 @@ def  isi_wasserstein_dd(isi1, isi2, n=2, bins=np.linspace(0,4,28), log=True, nor
 
 def temporal_isi_swasserstein_dd_v1(spk1, spk2, isi1, isi2, n=2, tbin=1000, bins=np.linspace(0,4,28), 
                                  log=True, norm=True, hist=False, sliced=True, dist_metric='sqeuclidean', **kwargs):
-    """ Temporally resolved wasserstein distance between two spike trains. 
-    This function takes the two spike trains and returns the emd between their joint ISI distributions.
-    in this case, this function:
-    1. bins the spike trains in time
-    2. calculates the joint isi distribution for each time bin
-    3. calculates the wasserstein distance between the joint isi distributions, for each time bin
-    4. returns the mean wasserstein distance, or the wasserstein distance for each time bin
-    Takes:
-        spk1: spike train 1 (in ms)
-        spk2: spike train 2 (in ms)
-        isi1: isi train 1 (in ms)
-        isi2: isi train 2 (in ms)
-        n: dimension of the joint isi distribution
-        tbin: temporal bin size (in ms)
-        bin: number of bins in the joint isi distribution
-        log: whether to log transform the isi
-        norm: whether to normalize the distance matrix
-        hist: whether to use the histogramdd method or the raw ot method (default False; for temporally resolved)
-        sliced: whether to use the sliced wasserstein distance (default True; for temporally resolved)
-        dist_metric: the distance metric to use for the distance matrix
-        kwargs: kwargs to pass to the ot.solve function
-    returns:
-        dist: the wasserstein distance between the two spike trains
+    """Temporally resolved Wasserstein distance between two spike trains.
+
+    Bins the spike trains in time, builds the joint ISI distribution per time
+    bin, computes the Wasserstein distance per bin, and returns the mean.
+
+    Parameters
+    ----------
+    spk1 : numpy.ndarray
+        First spike train, in ms.
+    spk2 : numpy.ndarray
+        Second spike train, in ms.
+    isi1 : numpy.ndarray
+        First ISI train, in ms.
+    isi2 : numpy.ndarray
+        Second ISI train, in ms.
+    n : int, optional
+        Dimension of the joint ISI distribution, by default 2.
+    tbin : float, optional
+        Temporal bin size in ms, by default 1000.
+    bins : int or array-like, optional
+        Number of bins, or explicit bin edges of the joint ISI histogram.
+    log : bool, optional
+        Log10-transform the ISIs first, by default True.
+    norm : bool, optional
+        Normalize the ground-cost matrix, by default True.
+    hist : bool, optional
+        Solve on binned histograms instead of raw samples, by default False.
+    sliced : bool, optional
+        Compute per-time-bin distances and average them, rather than solving
+        jointly across time and ISI space, by default True.
+    dist_metric : str, optional
+        Ground metric for the cost matrix, by default 'sqeuclidean'.
+    **kwargs
+        Passed to ``ot.solve`` / ``ot.solve_sample``.
+
+    Returns
+    -------
+    float
+        Mean Wasserstein distance across time bins.
     """
     t_bins = np.arange(np.min(np.hstack((spk1, spk2))), np.max(np.hstack((spk1, spk2)))+tbin, tbin)
     if isinstance(bins, int):
@@ -293,10 +374,23 @@ def _inner_solve_EMD(isi_corr1, isi_corr2, bins, dist_metric, norm, hist, kwargs
     return dist
 
 def biemd(isi1, isi2, lower=11, upper=200):
-    """
-    This is the biemd, which is the emd of the lower and upper parts of the isi, 
-    here we are looking for the emd of the tonic and burst parts of the isi dist
-    
+    """Bimodal EMD: sum of EMDs over the burst and tonic parts of the ISI distribution.
+
+    Parameters
+    ----------
+    isi1 : numpy.ndarray
+        First ISI train, in ms.
+    isi2 : numpy.ndarray
+        Second ISI train, in ms.
+    lower : float, optional
+        Upper ISI cutoff (ms) of the burst component, by default 11.
+    upper : float, optional
+        Lower ISI cutoff (ms) of the tonic component, by default 200.
+
+    Returns
+    -------
+    float
+        Sum of the burst-component and tonic-component EMDs.
     """
     #lower emd 
     lisi1 = isi1[isi1<=lower]
@@ -310,13 +404,29 @@ def biemd(isi1, isi2, lower=11, upper=200):
 
 #this is the sliced wasserstein distance for 2d distributions, can be superseded by the ot version
 def sliced_wasserstein(X, Y, num_proj=500, bins=None):
-    '''Takes:
-        X: 2d (or nd) histogram normalized to sum to one
-        Y: 2d (or nd) histogram normalized to sum to one
-        num_proj: Number of random projections to compute the mean over
-        ---
-        returns:
-        mean_emd_dist'''
+    """Sliced Wasserstein (EMD) distance between two n-D histograms.
+
+    Implementation of the (non-generalized) sliced Wasserstein distance as
+    described in https://arxiv.org/abs/1902.00434. Adapted from a Stack
+    Exchange answer by user Dougal
+    (https://stats.stackexchange.com/questions/404775).
+
+    Parameters
+    ----------
+    X : numpy.ndarray
+        2-D (or n-D) histogram normalized to sum to one.
+    Y : numpy.ndarray
+        2-D (or n-D) histogram normalized to sum to one.
+    num_proj : int, optional
+        Number of random projections averaged over, by default 500.
+    bins : numpy.ndarray, optional
+        Bin positions used as 1-D support; defaults to ``np.arange(dim)``.
+
+    Returns
+    -------
+    float
+        Mean EMD across projections.
+    """
      #% Implementation of the (non-generalized) sliced wasserstein (EMD) for 2d distributions as described here: https://arxiv.org/abs/1902.00434 %#
     # X and Y should be a 2d histogram 
     # Code adapted from stackoverflow user: Dougal - https://stats.stackexchange.com/questions/404775/calculate-earth-movers-distance-for-two-grayscale-images
@@ -356,6 +466,20 @@ def ot_dist_from_bins(bins, dist_metric='sqeuclidean'):
 
 
 def isi_hist(isi1, bins=np.logspace(0,4)):
+    """Normalized ISI histogram.
+
+    Parameters
+    ----------
+    isi1 : numpy.ndarray
+        ISI train, in ms.
+    bins : numpy.ndarray, optional
+        Histogram bin edges, by default ``np.logspace(0, 4)``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Histogram normalized to sum to one (small constant if empty).
+    """
     hisi1 = np.histogram(isi1, bins, density=False)[0].astype(np.float64)
     hisi1 /= hisi1.sum()
     if np.all(hisi1==0):
@@ -363,6 +487,22 @@ def isi_hist(isi1, bins=np.logspace(0,4)):
     return hisi1
 
 def emd_isi(isi1,isi2, bins=np.logspace(0,4)):
+    """1-D earth mover's distance between two ISI histograms.
+
+    Parameters
+    ----------
+    isi1 : numpy.ndarray
+        First ISI train, in ms.
+    isi2 : numpy.ndarray
+        Second ISI train, in ms.
+    bins : numpy.ndarray, optional
+        Histogram bin edges, by default ``np.logspace(0, 4)``.
+
+    Returns
+    -------
+    float
+        Wasserstein distance between the normalized ISI histograms.
+    """
     hisi1 = np.histogram(isi1, bins, density=False)[0].astype(np.float64)
     hisi2 = np.histogram(isi2, bins, density=False)[0].astype(np.float64)
     hisi1 /= hisi1.sum()
@@ -379,6 +519,20 @@ def emd_isi(isi1,isi2, bins=np.logspace(0,4)):
     return dist
 
 def emd_isi_hist(isihist1, isihist2):
+    """1-D earth mover's distance between two precomputed ISI histograms.
+
+    Parameters
+    ----------
+    isihist1 : numpy.ndarray
+        First normalized ISI histogram.
+    isihist2 : numpy.ndarray
+        Second normalized ISI histogram.
+
+    Returns
+    -------
+    float
+        Wasserstein distance between the histograms.
+    """
     if np.all(isihist1==0):
         isihist1 += 1e-6
     if np.all(isihist2==0):
@@ -389,6 +543,21 @@ def emd_isi_hist(isihist1, isihist2):
 #% Other Distance Functions %#
 
 def kde_dist(kde1, kde2):
+    """Inverse normalized overlap between two kernel density estimates.
+
+    Parameters
+    ----------
+    kde1 : sequence of scipy.stats.gaussian_kde
+        First KDE, wrapped in a length-1 sequence.
+    kde2 : sequence of scipy.stats.gaussian_kde
+        Second KDE, wrapped in a length-1 sequence.
+
+    Returns
+    -------
+    float
+        Inverse of the overlap integral normalized by self-overlaps; larger
+        means more dissimilar.
+    """
     dist = kde1[0].integrate_kde(kde2[0])
     norm2 = kde2[0].integrate_kde(kde2[0])
     norm1 = kde1[0].integrate_kde(kde1[0])
@@ -396,11 +565,37 @@ def kde_dist(kde1, kde2):
     return dist
 
 def pdist_kde(list_kde):
+    """Condensed pairwise :func:`kde_dist` matrix over a list of KDEs.
+
+    Parameters
+    ----------
+    list_kde : list
+        KDE objects to compare.
+
+    Returns
+    -------
+    numpy.ndarray
+        Condensed distance matrix (as from ``scipy.spatial.distance.pdist``).
+    """
     ar_kde = np.vstack(list_kde)
     cd_mat = spatial.distance.pdist(ar_kde, kde_dist)
     return cd_mat
 
 def isi_kde_dist(isi1, isi2):
+    """KDE-overlap distance between the joint 2-D ISI distributions of two trains.
+
+    Parameters
+    ----------
+    isi1 : numpy.ndarray
+        First ISI train, in ms.
+    isi2 : numpy.ndarray
+        Second ISI train, in ms.
+
+    Returns
+    -------
+    float
+        :func:`kde_dist` between KDEs of the 2-D ISI trains.
+    """
     #turn to 2d train
     isi_corr1, isi_corr2 = build_n_train(isi1), build_n_train(isi2)
     #build kdes
@@ -411,11 +606,44 @@ def isi_kde_dist(isi1, isi2):
     return dist
 
 def ks_isi(isi1, isi2):
+    """Two-sample Kolmogorov-Smirnov statistic between two ISI distributions.
+
+    Parameters
+    ----------
+    isi1 : numpy.ndarray
+        First ISI train, in ms.
+    isi2 : numpy.ndarray
+        Second ISI train, in ms.
+
+    Returns
+    -------
+    float
+        KS statistic.
+    """
     dist = stats.ks_2samp(isi1, isi2)[0]
     return dist
 
 
 def enforce_no_burst(isi, threshold, print_index=False):
+    """Penalty term that discourages bursting.
+
+    Computes the burst index (fraction of ISIs <= 8 ms) and inflates it
+    1000-fold when it exceeds ``threshold``.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    threshold : float
+        Maximum tolerated burst index.
+    print_index : bool, optional
+        Print the burst index, by default False.
+
+    Returns
+    -------
+    float
+        Burst index, scaled by 1000 if above threshold.
+    """
     burst_count = len(isi[isi<=8])
     overallsize = len(isi)
     burst_index = burst_count/overallsize
@@ -427,6 +655,25 @@ def enforce_no_burst(isi, threshold, print_index=False):
         return burst_index
 
 def enforce_burst(isi, threshold, print_index=False):
+    """Penalty term that encourages bursting.
+
+    Computes the burst index (fraction of ISIs <= 8 ms) and returns its
+    inverse, inflated 1000-fold when the index falls below ``threshold``.
+
+    Parameters
+    ----------
+    isi : numpy.ndarray
+        ISI train, in ms.
+    threshold : float
+        Minimum desired burst index.
+    print_index : bool, optional
+        Print the burst index, by default False.
+
+    Returns
+    -------
+    float
+        Inverse burst index, scaled by 1000 if below threshold.
+    """
     burst_count = len(isi[isi<=8])
     overallsize = len(isi)
     burst_index = burst_count/overallsize
@@ -441,10 +688,28 @@ def enforce_burst(isi, threshold, print_index=False):
 
 #TODO add the other distance functions
 def emd_pdist_isi(isi_trains, nD=1, temporal=False, **kwargs):
+    """Pairwise EMD between ISI trains (not implemented)."""
     pass
 
 def emd_pdist_isi_hist(isi_hists, nD=1, temporal=False, **kwargs):
-    """"""
+    """Pairwise earth mover's distance between precomputed ISI histograms.
+
+    Parameters
+    ----------
+    isi_hists : list of numpy.ndarray
+        Normalized ISI histograms.
+    nD : int, optional
+        Unused, by default 1.
+    temporal : bool, optional
+        Unused, by default False.
+    **kwargs
+        Unused.
+
+    Returns
+    -------
+    numpy.ndarray
+        Distance matrix of shape ``(n_hists, n_hists)``.
+    """
     #this is the earth movers distance between all pairs of precomputed isi histograms
     #this function takes a list of isi histograms and returns the emd between all pairs of isi histograms
     cdmat = np.zeros((len(isi_hists),len(isi_hists)))

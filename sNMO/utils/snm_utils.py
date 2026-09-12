@@ -1,3 +1,10 @@
+"""Electrophysiology feature utilities.
+
+Spike detection (via IPFX), passive-property estimation (RMP, resistance,
+capacitance, sag), FI-curve computation, error primitives, and debug plotting.
+Data arrays follow the ``(n_sweeps, n_timepoints)`` convention; spike times
+are in seconds, ``dt`` in ms.
+"""
 import numpy as np
 import pandas as pd
 from ipfx import feature_extractor
@@ -25,6 +32,34 @@ import matplotlib.pyplot as plt
 
 
 def detect_spike_times(dataX, dataY, dataC, sweeps=None, dvdt=20, swidth=10, speak=-10, lower=None, upper=None):
+    """Detect spike times per sweep using the IPFX spike feature extractor.
+
+    Parameters
+    ----------
+    dataX : numpy.ndarray
+        Time array, shape ``(n_sweeps, n_timepoints)``, in seconds.
+    dataY : numpy.ndarray
+        Voltage array (mV), same shape.
+    dataC : numpy.ndarray
+        Current array (pA), same shape.
+    sweeps : array-like, optional
+        Sweep indices to process; defaults to all sweeps.
+    dvdt : float, optional
+        dV/dt threshold for spike detection (V/s), by default 20.
+    swidth : float, optional
+        Max spike interval passed to IPFX, in ms, by default 10.
+    speak : float, optional
+        Minimum spike peak (mV), by default -10.
+    lower : float, optional
+        Detection window start (s), by default sweep start.
+    upper : float, optional
+        Detection window end (s), by default sweep end.
+
+    Returns
+    -------
+    list of numpy.ndarray
+        Spike times (seconds) per sweep; empty list for sweeps without spikes.
+    """
     # requires IPFX (allen institute). Modified version by smestern
     # install using pip install git+https://github.com/smestern/ipfx.git Not on git yet
     # works with abf and nwb
@@ -62,6 +97,23 @@ def detect_spike_times(dataX, dataY, dataC, sweeps=None, dvdt=20, swidth=10, spe
 
 
 def compute_threshold(dataX, dataY, dataC, sweeps, dvdt=20):
+    """Estimate spike threshold voltage (mV) from the first spiking sweep.
+
+    Parameters
+    ----------
+    dataX, dataY, dataC : numpy.ndarray
+        Time (s), voltage (mV), and current (pA) arrays,
+        shape ``(n_sweeps, n_timepoints)``.
+    sweeps : array-like or None
+        Sweep indices to process; None uses all sweeps.
+    dvdt : float, optional
+        dV/dt threshold for spike detection (V/s), by default 20.
+
+    Returns
+    -------
+    float
+        Mean threshold voltage of the first sweep with spikes, or 0 if none.
+    """
     # requires IPFX (allen institute). Modified version by smestern
     # install using pip install git+https://github.com/smestern/ipfx.git Not on git yet
     # works with abf and nwb
@@ -86,11 +138,13 @@ def compute_threshold(dataX, dataY, dataC, sweeps, dvdt=20):
 
 
 def compute_dt(dataX):
+    """Return the sample interval of a time array in ms."""
     dt = dataX[0, 1] - dataX[0, 0]
     dt = dt * 1000  # ms
     return dt
 
 def compute_steady_hyp(dataY, dataC, ind=[0,1]):
+    """Mean voltage between the stimulus onset/offset indices given by ``ind``."""
     stim_index = find_stim_changes(dataC[0,:])
     if len(stim_index) < 2:
         mean_steady= np.nanmean(dataY[:,:])
@@ -99,6 +153,7 @@ def compute_steady_hyp(dataY, dataC, ind=[0,1]):
     return mean_steady
 
 def compute_rmp(dataY, dataC):
+    """Resting membrane potential (mV): mean pre-stimulus voltage across sweeps."""
     try:
         deflection = np.nonzero(dataC[0, :])[0][0] - 1
     except:
@@ -109,6 +164,7 @@ def compute_rmp(dataY, dataC):
     return rmp1
 
 def find_stim_changes(dataI):
+    """Indices where the injected current steps up or down."""
     diff_I = np.diff(dataI)
     infl = np.nonzero(diff_I)[0]
     
@@ -118,6 +174,7 @@ def find_stim_changes(dataI):
     return infl
 
 def find_decline_fi(spikes):
+    """Index of the first sweep where spike count declines (depolarization block), or None."""
     spike_count = [len(x) for x in spikes]
     decline = np.where(np.diff(spike_count)<-1,1, 0)
     inflection = np.nonzero(decline)[0]
@@ -128,14 +185,34 @@ def find_decline_fi(spikes):
     return sweep_upper
 
 def find_downward(dataI):
+    """Index of the first downward (hyperpolarizing) current step."""
     diff_I = np.diff(dataI)
     downwardinfl = np.nonzero(np.where(diff_I<0, diff_I, 0))[0][0]
     return downwardinfl
 
 def exp_decay_1p(t, a, b1, alphaFast):
+    """Single-exponential decay model used for membrane time-constant fits."""
     return (a + b1*(1-np.exp(-t/alphaFast)))
 
 def exp_decay_factor(dataT,dataV,dataI, time_aft=50, plot=False, sag=True):
+    """Fit a single-exponential to the voltage response and return its time constant.
+
+    Parameters
+    ----------
+    dataT, dataV, dataI : numpy.ndarray
+        1-D time (s), voltage (mV), and current (pA) traces for one sweep.
+    time_aft : float, optional
+        Percent of the stimulus window used for fitting, by default 50.
+    plot : bool, optional
+        Show a debug plot of the fit, by default False.
+    sag : bool, optional
+        Restrict the fit to the pre-sag minimum, by default True.
+
+    Returns
+    -------
+    float
+        Membrane time constant (s), or 0 on failure.
+    """
     try:
         time_aft = time_aft / 100
         if time_aft > 1:
@@ -175,6 +252,22 @@ def exp_decay_factor(dataT,dataV,dataI, time_aft=50, plot=False, sag=True):
         return 0
 
 def compute_sag(dataT,dataV,dataI, time_aft=50):
+    """Sag amplitude and steady-state voltage of a hyperpolarizing sweep.
+
+    Parameters
+    ----------
+    dataT, dataV, dataI : numpy.ndarray
+        1-D time (s), voltage (mV), and current (pA) traces for one sweep.
+    time_aft : float, optional
+        Percent of the stimulus window searched for the sag minimum,
+        by default 50.
+
+    Returns
+    -------
+    tuple of float
+        ``(sag_diff, vm)``: sag depth relative to steady state, and the
+        steady-state voltage (mV).
+    """
     min_max = [np.argmin, np.argmax]
     find = 0
     time_aft = time_aft / 100
@@ -206,6 +299,10 @@ def compute_sag(dataT,dataV,dataI, time_aft=50):
     return sag_diff, vm
 
 def membrane_resistance(dataT,dataV,dataI):
+    """Input resistance (ohms) from the voltage deflection of a hyperpolarizing step.
+
+    Returns NaN on failure.
+    """
     try:
         diff_I = np.diff(dataI)
         downwardinfl = np.nonzero(np.where(diff_I<0, diff_I, 0))[0][0]
@@ -227,6 +324,19 @@ def membrane_resistance(dataT,dataV,dataI):
         return np.nan
 
 def membrane_resistance_subt(dataT, dataV,dataI):
+    """Input resistance (in Gohm) from a linear fit across subthreshold sweeps.
+
+    Parameters
+    ----------
+    dataT, dataV, dataI : numpy.ndarray
+        Time (s), voltage (mV), and current (pA) arrays,
+        shape ``(n_sweeps, n_timepoints)``.
+
+    Returns
+    -------
+    float
+        Slope of the V-I relationship, in gigaohms.
+    """
     resp_data = []
     stim_data = []
     for i, sweep in enumerate(dataV):
@@ -244,6 +354,7 @@ def membrane_resistance_subt(dataT, dataV,dataI):
 
 
 def mem_cap(resist, tau_1p):
+    """Membrane capacitance (farads) from resistance (ohms) and time constant (s)."""
     #tau = RC
     #C = R/tau
     
@@ -278,27 +389,33 @@ def plot_adex_state(adex_state_monitor):
     plt.title("Adaptation current")
 
 def compute_sse(y, yhat):
+    """Sum of squared errors between two arrays."""
     mse = np.sum(np.square(y - yhat))
     return mse
 
 
 def compute_mse(y, yhat):
+    """Mean squared error between two arrays."""
     mse = np.mean(np.square(y - yhat))
     return mse
 
 def compute_mlse(y, yhat):
+    """Mean squared log10 error between two arrays."""
     mse = np.mean(np.square(np.log10(y+1) - np.log10(yhat+1)))
     return mse
 
 def compute_se(y, yhat):
+    """Element-wise squared error between two arrays."""
     se = np.square(y - yhat)
     return se
 
 def compute_ae(y, yhat):
+    """Element-wise absolute error between two arrays."""
     ae = np.abs(y - yhat)
     return ae
 
 def mean_confidence_interval(data, confidence=0.95):
+    """Mean and confidence bounds ``(m, m-h, m+h)`` of a 1-D sample."""
     a = 1.0 * np.array(data)
     n = len(a)
     m, se = np.mean(a), sem(a)
@@ -307,6 +424,23 @@ def mean_confidence_interval(data, confidence=0.95):
 
 
 def equal_array_size_1d(array1, array2, method='append', append_val=0):
+    """Make two 1-D arrays equal length.
+
+    Parameters
+    ----------
+    array1, array2 : numpy.ndarray
+        Input arrays.
+    method : {'append', 'trunc', 'interp'}, optional
+        Pad the shorter with ``append_val``, truncate the longer, or
+        extrapolate the shorter by interpolation, by default 'append'.
+    append_val : float, optional
+        Padding value for 'append', by default 0.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The two equal-length arrays.
+    """
     ar1_size = array1.shape[0]
     ar2_size = array2.shape[0]
     if ar1_size == ar2_size:
@@ -365,6 +499,7 @@ def compute_spike_dist_euc(y, yhat):
 
 
 def compute_corr(y, yhat):
+    """Max Pearson correlation between two (length-equalized, NaN-safe) arrays."""
 
     y, yhat = equal_array_size_1d(y, yhat, 'append')
     y = np.nan_to_num(y, nan=0, posinf=0, neginf=0)
@@ -376,17 +511,20 @@ def compute_corr(y, yhat):
     return np.amax(corr_coef)
 
 def replace_nan(a):
+    """Return a copy with NaNs replaced by the array's nanmax."""
     temp = a.copy()
     temp[np.isnan(a)] = np.nanmax(a)
     return temp
 
 def drop_rand_rows(a, num):
+    """Delete ``num`` random rows from a 2-D array."""
     rows = a.shape[0]-1
     rows_to_drop = np.random.rarandint(0, rows, num)
     a = np.delete(a,rows_to_drop,axis=0)
     return a
 
 def compute_distro_mode(x, bin=20, wrange=False):
+    """Histogram-based mode of a distribution, with bin width ``bin``."""
     if wrange:
         bins = np.arange(np.amin(x)-bin, np.amax(x)+bin, bin)
     else:
@@ -400,6 +538,7 @@ def compute_distro_mode(x, bin=20, wrange=False):
 
 
 def compute_corr_minus(y, yhat):
+    """1 minus the max Pearson correlation (as an error term)."""
 
     y, yhat = equal_array_size_1d(y, yhat, 'append')
     y = np.nan_to_num(y, nan=0, posinf=0, neginf=0)
@@ -411,6 +550,22 @@ def compute_corr_minus(y, yhat):
     return corr_coef
 
 def compute_FI(spkind, dt, dataC):
+    """Instantaneous firing frequency, current at spikes, and ISIs per sweep.
+
+    Parameters
+    ----------
+    spkind : list of numpy.ndarray
+        Spike sample indices per sweep.
+    dt : float
+        Sample interval.
+    dataC : numpy.ndarray
+        Current array, shape ``(n_sweeps, n_timepoints)``.
+
+    Returns
+    -------
+    tuple of list
+        ``(f, i, isi)``: reciprocal ISIs, current values at spikes, and ISIs.
+    """
     isi = [ dt*np.diff(x) for x in spkind ]
     f = [ np.reciprocal(x) for x in isi ]
     i = []
@@ -421,6 +576,7 @@ def compute_FI(spkind, dt, dataC):
     return f, i, isi
     
 def compute_min_stim(dataY, dataX, strt, end):
+    """Minimum voltage between times ``strt`` and ``end`` (seconds)."""
     #find the strt, end
     index_strt = np.argmin(np.abs(dataX - strt))
     index_end = np.argmin(np.abs(dataX - end))
@@ -429,6 +585,22 @@ def compute_min_stim(dataY, dataX, strt, end):
     return amin
 
 def compute_FI_curve(spike_times, time, bin=20):
+    """FI curve (spike rate per sweep) and mean ISI per sweep.
+
+    Parameters
+    ----------
+    spike_times : list of numpy.ndarray
+        Spike times per sweep, in seconds.
+    time : float
+        Sweep duration in seconds (rate denominator).
+    bin : int, optional
+        Unused, by default 20.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``(rates, mean_isis)``: firing rate (Hz) and mean ISI (ms) per sweep.
+    """
     FI_full = []
     isi=[]
     for r in spike_times:
@@ -445,6 +617,24 @@ def compute_FI_curve(spike_times, time, bin=20):
     return (np.hstack(FI_full) /time), np.hstack(isi)
             
 def add_spikes_to_voltage(spike_times,voltmonitor, peak=33, index=0):
+    """Superimpose spike peaks onto a recorded voltage trace.
+
+    Parameters
+    ----------
+    spike_times : numpy.ndarray
+        Spike times in ms.
+    voltmonitor : brian2.StateMonitor
+        Monitor holding the simulated voltage.
+    peak : float, optional
+        Value (mV) written at spike samples, by default 33.
+    index : int, optional
+        Neuron index within the monitor, by default 0.
+
+    Returns
+    -------
+    numpy.ndarray
+        Voltage trace (mV) with spikes imposed.
+    """
     if len(spike_times) > 0:
             trace_round = np.around(voltmonitor.t/ms, decimals=0)
             spikes_round = np.around(spike_times, decimals=0)
@@ -457,6 +647,18 @@ def add_spikes_to_voltage(spike_times,voltmonitor, peak=33, index=0):
              
 
 def sweepwise_qc(x, y, c):
+    """Drop sweeps whose modal voltage falls outside a plausible range.
+
+    Parameters
+    ----------
+    x, y, c : numpy.ndarray
+        Time, voltage, and current arrays, shape ``(n_sweeps, n_timepoints)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Filtered ``(x, y, c)``.
+    """
     #remove sweeps with a voltage value outside a range of -90, -40
     sweep_wise_mode = np.apply_along_axis(compute_distro_mode, 1, y, bin=5)
     arg = np.where(np.logical_and(sweep_wise_mode>=-90, sweep_wise_mode<=200))[0]

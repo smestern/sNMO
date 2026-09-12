@@ -1,6 +1,11 @@
-from loadABF import *
-from loadNWB import *
-from utils import *
+"""Batch-fit script keyed on NWB metadata (cell IDs, membrane parameters).
+
+Intended to be run as a script; scans a folder of NWB files and fits
+qualifying cells with SNPE.
+"""
+from .utils.loadABF import *
+from .utils.loadNWB import *
+from .utils import *
 import os
 import glob
 import pandas as pd
@@ -14,6 +19,19 @@ parallel = False
 
 
 def fit_cell(fp):
+    """Fit one NWB file if it passes ID/QC/sweep checks.
+
+    Parameters
+    ----------
+    fp : str
+        Path to the NWB file.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Fit results with id/cm/taum columns, or the DataFrame class if the
+        cell was skipped.
+    """
     cell_id = fp.split("\\")[-1].split(".")[0]
     realX, realY, realC = loadNWB(fp)
     if realX.shape[0] == 15:
@@ -34,6 +52,7 @@ def fit_cell(fp):
     return pd.DataFrame
 
 def main():
+    """Fit all NWB files in the parent folder and save combined results to CSV."""
     _dir = os.path.dirname(__file__)
     _path = glob.glob(_dir +'//..//*.nwb')
     file_id =[]

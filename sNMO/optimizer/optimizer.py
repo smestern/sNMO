@@ -1,3 +1,10 @@
+"""Multi-backend optimizer with a unified ask/tell interface.
+
+Provides the :func:`snmOptimizer` factory dispatching to Nevergrad (``ng``),
+scikit-optimize (``skopt``), SBI (``sbi``), or Ax (``ax``) backends. All
+backends implement ``ask()`` / ``tell()`` / ``get_result()`` and convert raw
+floats to Brian2 quantities via ``attach_units()``.
+"""
 import logging
 import sys
 
@@ -51,10 +58,44 @@ DEwithHam = ng.optimizers.Chaining([ng.optimizers.ScrHammersleySearch, ng.optimi
 
 
 def snmOptimizer(params_dict, batch_size, rounds, parallel_jobs=1, backend='ng', nevergrad_kwargs={}, skopt_kwargs={}, nevergrad_opt=DEwithHam, sbi_kwargs={}):
-    ''' A backend agnostic optimizer, which should allow easier switching between skopt and nevergrad. internal optimizaion code handles returning the 
-    params in a way that b2 models want  
-    Takes:
-    '''
+    """Backend-agnostic optimizer factory.
+
+    Allows easy switching between optimization backends; the returned
+    optimizer handles returning parameters in the form Brian2 models expect
+    (with units attached).
+
+    Parameters
+    ----------
+    params_dict : dict
+        Parameter constraints as ``{name: [low, high]}`` pairs, plus a
+        ``'units'`` key listing Brian2 unit names for each parameter.
+    batch_size : int
+        Number of candidate parameter sets evaluated per round.
+    rounds : int
+        Number of ask/tell rounds (budget = rounds * batch_size).
+    parallel_jobs : int, optional
+        Number of parallel evaluation jobs, by default 1.
+    backend : {'ng', 'skopt', 'sbi', 'ax'}, optional
+        Optimization backend, by default 'ng'.
+    nevergrad_kwargs : dict, optional
+        Extra kwargs for the Nevergrad optimizer.
+    skopt_kwargs : dict, optional
+        Extra kwargs for the scikit-optimize optimizer (currently unused).
+    nevergrad_opt : nevergrad.optimizers.base.ConfiguredOptimizer, optional
+        Nevergrad optimizer class, by default Hammersley-seeded two-points DE.
+    sbi_kwargs : dict, optional
+        Extra kwargs for :class:`SBI_optimizer`.
+
+    Returns
+    -------
+    snMOptimizer
+        Optimizer instance for the requested backend.
+
+    Raises
+    ------
+    ImportError
+        If the requested backend's optional dependencies are not installed.
+    """
     if backend == 'ng':
             return NG_optimizer(params_dict.copy(), batch_size, rounds, nevergrad_opt, nevergrad_kwargs=nevergrad_kwargs, parallel_jobs=parallel_jobs)  
     elif backend == 'skopt':
@@ -69,17 +110,43 @@ def snmOptimizer(params_dict, batch_size, rounds, parallel_jobs=1, backend='ng',
             return Ax_optimizer(params_dict.copy(), batch_size, rounds, parallel_jobs=parallel_jobs)
             
 class snMOptimizer():
+    """Abstract base class defining the ask/tell optimizer contract.
+
+    Subclasses must implement ``ask()`` (propose a batch of candidate
+    parameter sets), ``tell(points, errors)`` (report their errors), and
+    ``get_result()`` (return the best parameter set found).
+    """
     def __init__():
         raise "Not Implemented; this is an abstract class"
         pass
     def ask():
+        """Propose a batch of candidate parameter sets. Implemented by subclasses."""
         pass
     def tell():
+        """Report errors for the last asked batch. Implemented by subclasses."""
         pass
     def get_result():
+        """Return the best parameter set found. Implemented by subclasses."""
         pass
     def optimize(self, func, error_func=None, kwargs={}):
+        """Run the full ask/tell loop against a user-supplied function.
 
+        Parameters
+        ----------
+        func : callable
+            Called with each candidate param dict; returns either the error
+            directly or values consumable by ``error_func``.
+        error_func : callable, optional
+            Converts ``func``'s output to a scalar error. If None, ``func``
+            must return the error itself.
+        kwargs : dict, optional
+            Unused.
+
+        Returns
+        -------
+        dict
+            Best-fit parameters from :meth:`get_result`.
+        """
         #this is a wrapper function to allow the user to pass in a function to optimize, and an error function to use if the user wants to use a different error function
         #than the one defined in the model. If no error function is passed, the func most return a single value which will be used as the error
         #or args that can be passed to the error function
@@ -95,6 +162,18 @@ class snMOptimizer():
         return self.get_result()
         
     def attach_units(self, param_dict):
+        """Attach Brian2 units to raw float parameter values.
+
+        Parameters
+        ----------
+        param_dict : dict or list of dict
+            Parameter values keyed by name, ordered like the constraint dict.
+
+        Returns
+        -------
+        dict or list of dict
+            Same structure with values converted to Brian2 Quantities.
+        """
         if isinstance(param_dict, list):
             new_list = []
             for row in param_dict:
@@ -108,6 +187,28 @@ class snMOptimizer():
         return param_dict
 
 class NG_optimizer(snMOptimizer):
+    """Nevergrad-backed optimizer.
+
+    Parameters
+    ----------
+    params_dict : dict
+        ``{name: [low, high]}`` constraints plus a ``'units'`` key.
+    batch_size : int
+        Candidates per round.
+    rounds : int
+        Number of rounds (budget = rounds * batch_size).
+    optimizer : nevergrad.optimizers.base.ConfiguredOptimizer
+        Nevergrad optimizer class to instantiate.
+    nevergrad_kwargs : dict, optional
+        Extra kwargs forwarded to the Nevergrad optimizer.
+    batch_trials : bool, optional
+        Return asked params as a dict of lists (True) or list of dicts
+        (False), by default True.
+    include_units : bool, optional
+        Attach Brian2 units to asked params, by default True.
+    parallel_jobs : int, optional
+        Parallel evaluation jobs used by :meth:`snMOptimizer.optimize`.
+    """
     def __init__(self, params_dict, batch_size, rounds, optimizer, nevergrad_kwargs={}, batch_trials=True, include_units=True, parallel_jobs=1):
         #Build Params
         self._units = [globals()[x] for x in params_dict.pop('units')]
@@ -129,6 +230,19 @@ class NG_optimizer(snMOptimizer):
             var_dict[key] = temp_var
         self.params = ng.p.Dict(**var_dict)
     def ask(self, n_points=None):
+        """Ask the backend for a batch of candidate parameter sets.
+
+        Parameters
+        ----------
+        n_points : int, optional
+            Number of candidates; defaults to ``batch_size``.
+
+        Returns
+        -------
+        dict or list of dict
+            Candidate parameters (dict of lists when ``batch_trials``),
+            with Brian2 units attached when ``include_units``.
+        """
         if n_points is None:
             n_points = self.batch_size
         self.points_list = []
@@ -146,12 +260,33 @@ class NG_optimizer(snMOptimizer):
             param_dict = self.attach_units(param_dict)
         return param_dict
     def tell(self, points, errors):
+        """Report per-candidate errors for the last asked batch.
+
+        Parameters
+        ----------
+        points : Any
+            Unused; the internally stored asked points are used.
+        errors : numpy.ndarray
+            Error per candidate, shape ``(n_points,)``.
+        """
         #assume its coming back in with the same number of points
         #otherwise this will break
         assert errors.shape[0] == len(self.points_list)
         for i, row in enumerate(self.points_list):
             self.opt.tell(row, errors[i])
     def get_result(self, with_units=True):
+        """Return the backend's recommended best parameter set.
+
+        Parameters
+        ----------
+        with_units : bool, optional
+            Attach Brian2 units, by default True.
+
+        Returns
+        -------
+        dict
+            Best-fit parameter values keyed by name.
+        """
         best_val = self.opt.provide_recommendation().value
         if with_units:
             for i, (key, val) in enumerate(best_val.items()):
@@ -159,6 +294,25 @@ class NG_optimizer(snMOptimizer):
         return best_val
         
 class SKopt_optimizer(snMOptimizer):
+    """scikit-optimize-backed optimizer.
+
+    Parameters
+    ----------
+    params : list
+        Parameter bounds as skopt dimension definitions.
+    param_labels : list of str
+        Parameter names matching ``params`` order.
+    batch_size : int
+        Candidates per round.
+    rounds : int
+        Number of rounds.
+    optimizer : str, optional
+        skopt base estimator (e.g. 'RF', 'GP'), by default 'RF'.
+    parallel_jobs : int, optional
+        Parallel evaluation jobs, by default 1.
+    skopt_kwargs : dict, optional
+        Unused.
+    """
     def __init__(self, params, param_labels, batch_size, rounds, optimizer='RF', parallel_jobs=1, skopt_kwargs={}):
         #Build Params
         self._params = params
@@ -173,6 +327,18 @@ class SKopt_optimizer(snMOptimizer):
         self.params = space.Space(self._params)
     
     def ask(self, n_points=None):
+        """Ask skopt for a batch of candidates.
+
+        Parameters
+        ----------
+        n_points : int, optional
+            Number of candidates; defaults to ``batch_size``.
+
+        Returns
+        -------
+        dict
+            Candidate values as ``{label: ndarray}`` (no units attached).
+        """
         if n_points is None:
             n_points = self.batch_size
         self.param_list = np.asarray(self.opt.ask(n_points=n_points)) ##asks the optimizer for new params to fit
@@ -181,11 +347,27 @@ class SKopt_optimizer(snMOptimizer):
             self.param_dict[label] = col
         return self.param_dict
     def tell(self, points, errors):
+        """Report per-candidate errors for the last asked batch.
+
+        Parameters
+        ----------
+        points : Any
+            Unused; the internally stored asked points are used.
+        errors : numpy.ndarray
+            Error per candidate, shape ``(n_points,)``.
+        """
         #assume its coming back in with the same number of points
         #otherwise this will break
         assert errors.shape[0] == len(self.param_list)
         self.opt.tell(self.param_list.tolist(), errors.tolist())
     def get_result(self):
+        """Return the best parameter set found so far.
+
+        Returns
+        -------
+        dict
+            Best-fit parameter values keyed by label.
+        """
         results = self.opt.get_result() #returns a result containing the param - error matches
         out = results.x ##asks the optimizer for new params to fit
         param_dict = {}
@@ -198,7 +380,14 @@ if not sbi_loaded:
     SBI_optimizer = None
 else:
   class SBI_optimizer(snMOptimizer):
-    """ 
+    """Simulation-based-inference (SBI/SNPE) 'optimizer'.
+
+    Wraps SNPE posterior estimation in the ask/tell interface: ``ask``
+    samples candidates from the current proposal (prior or restricted
+    posterior), ``tell`` trains the density estimator on the returned
+    errors, and ``get_result`` extracts the MAP (or highest-log-prob)
+    parameter set. Supports loading a prefit posterior and conditional
+    sampling with fixed parameters.
     """
     def __init__(self, params_dict, batch_size, rounds, x_obs=None, n_initial_sim=1000, prefit_posterior=None, sample_conditional=None, parallel_jobs=1):
         """ An SBI 'optimizer' which allows simple generation of a posterior, or multi-round inference to focus on a particular sample.
@@ -320,7 +509,15 @@ else:
         return self.param_dict
 
     def tell(self, points, errors):
-        
+        """Train the density estimator on the last batch and restrict the proposal.
+
+        Parameters
+        ----------
+        points : Any
+            Unused; the internally stored asked points are used.
+        errors : numpy.ndarray
+            Observation/error vector per candidate.
+        """
         assert errors.shape[0] == len(self.param_list)
         dens_est = self.opt.append_simulations(torch.tensor(self.param_list, dtype=default_dtype), torch.tensor(errors, dtype=default_dtype), proposal=self.proposal).train(force_first_round_loss=True)
         
@@ -333,6 +530,24 @@ else:
         return
 
     def get_result(self, points=50, from_cache=False, use_map=True):
+        """Return the best parameter set from the latest posterior.
+
+        Parameters
+        ----------
+        points : int, optional
+            Number of posterior samples when not using MAP, by default 50.
+        from_cache : bool, optional
+            Reuse the last asked samples instead of resampling, by default
+            False.
+        use_map : bool, optional
+            Return the posterior MAP rather than the highest-log-prob
+            sample, by default True.
+
+        Returns
+        -------
+        dict
+            Best-fit parameters with Brian2 units attached.
+        """
         self.posts[-1].sample_with_mcmc = True
         #if the user asks, use MAP
         if use_map:
@@ -353,6 +568,16 @@ else:
         return res_dict
 
     def fit(self, model, id='default'):
+        """Run the full multi-round inference loop against a Brian2 model.
+
+        Parameters
+        ----------
+        model : brian2_model
+            Model with real data attached; simulated via
+            ``build_feature_curve``.
+        id : str, optional
+            Identifier used in progress prints and output filenames.
+        """
         min_ar = []
         print(f"== Starting Optimizer with {self.rounds} rounds ===")
         for i in np.arange(self.rounds):
@@ -395,6 +620,18 @@ else:
             print(f"[CELL {id}] - iter {i} excuted in {(t_end-t_start)/60} min, with error {np.amin(y)} ") #
         
     def fi_passthru(self, args):
+            """Simulator passthrough for SBI: torch params in, FI-curve features out.
+
+            Parameters
+            ----------
+            args : torch.Tensor
+                Candidate parameters, shape ``(n_candidates, n_params)``.
+
+            Returns
+            -------
+            torch.Tensor
+                FI-curve feature matrix, NaN/Inf replaced with 0.
+            """
             dict_in = {}
             for i, (row, (key, val)) in enumerate(zip(args.numpy().T, self._params.items())):
                 dict_in[key] = row * self._units[i]
@@ -436,6 +673,26 @@ else:
 
 if ax_loaded:
     class Ax_optimizer():
+        """Ax (Bayesian optimization) backed optimizer.
+
+        Uses a Sobol-then-GPEI generation strategy. Only available when the
+        ``ax`` extra is installed (``pip install sNMO[ax]``).
+
+        Parameters
+        ----------
+        params_dict : dict
+            ``{name: [low, high]}`` constraints plus a ``'units'`` key.
+        batch_size : int
+            Candidates per round.
+        rounds : int
+            Number of rounds.
+        device_gp : {'cuda', 'cpu'}, optional
+            Device for the GP model (falls back to cpu), by default 'cuda'.
+        num_sobol : int, optional
+            Number of Sobol (quasi-random) rounds before GPEI, by default 3.
+        parallel_jobs : int, optional
+            Unused, by default 1.
+        """
         class dummy_metric(Metric):
             def fetch_trial_data(self, trial):  
                 records = []
@@ -515,6 +772,18 @@ if ax_loaded:
             return gs
         
         def ask(self, n_points=None):
+            """Ask Ax's generation strategy for a batch of candidates.
+
+            Parameters
+            ----------
+            n_points : int, optional
+                Number of candidates; defaults to ``batch_size``.
+
+            Returns
+            -------
+            dict
+                Candidate values as ``{name: list}`` with Brian2 units.
+            """
             if n_points is None:
                 n_points = self.batch_size
             self._internal_run_count +=1
@@ -532,6 +801,15 @@ if ax_loaded:
             return param_dict
     
         def tell(self, points, errors):
+            """Report per-candidate errors for the last asked batch.
+
+            Parameters
+            ----------
+            points : Any
+                Unused; the internally stored trial is used.
+            errors : numpy.ndarray
+                Error per candidate, shape ``(n_points,)``.
+            """
             #assume its coming back in with the same number of points
             #otherwise this will break
             #assert errors.shape[0] == len(self.points_list)
@@ -540,6 +818,18 @@ if ax_loaded:
             data = self.exp.fetch_data()
             
         def get_result(self, with_units=True):
+            """Return the best parameter set found across all trials.
+
+            Parameters
+            ----------
+            with_units : bool, optional
+                Attach Brian2 units, by default True.
+
+            Returns
+            -------
+            dict
+                Best-fit parameter values keyed by name.
+            """
             best_parameters = self.find_best_parameters()
             best_val={}
             if with_units:
@@ -548,6 +838,13 @@ if ax_loaded:
             return best_val
 
         def find_best_parameters(self):
+            """Return the arm parameters with the lowest observed error.
+
+            Returns
+            -------
+            dict
+                Raw (unitless) parameter values of the best arm.
+            """
             data = self.exp.fetch_data().df
             # get the error
             error = data['mean'].to_numpy()

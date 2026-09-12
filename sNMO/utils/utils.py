@@ -1,15 +1,21 @@
+"""General-purpose helpers (debug tracing decorator)."""
 import functools
 import inspect
 
 
 def DEBUG_WRAPPER(func):
-    '''This is a decorator that will wrap a function and print out the args and kwargs of the function if the DEBUG flag is set to true
-    ______
-    takes:
-    func (function): the function to wrap
-    returns:
-    wrapper (function): the wrapped function
-    '''
+    """Decorator that prints args/kwargs of the wrapped call when ``DEBUG`` is set.
+
+    Parameters
+    ----------
+    func : callable
+        Function to wrap.
+
+    Returns
+    -------
+    callable
+        The wrapped function.
+    """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         if 'DEBUG' in globals():

@@ -1,5 +1,11 @@
+"""NWB (and dispatching ABF) file loading for patch-clamp recordings.
+
+Returns time/voltage/current arrays in the package's
+``(n_sweeps, n_timepoints)`` convention. Sweep selection is controlled by
+``global_stim_names`` (include/exclude substrings of stimulus descriptions).
+"""
 import numpy as np
-from loadABF import loadABF
+from .loadABF import loadABF
 try:
     import h5py
     ##Does not import when using python-matlab interface on windows machines
@@ -78,6 +84,16 @@ def loadNWB(file_path, return_obj=False, old=False):
 ##Call like nwb = nwbfile('test.nwb')
 ##Sweep data is then located at nwb.dataX, nwb.dataY, nwb.dataC (for stim)
 class old_nwbFile(object):
+    """Legacy NWB loader: loads all sweeps without stimulus filtering.
+
+    Sweep data is exposed at ``dataX`` (s), ``dataY`` (mV), and ``dataC``
+    (pA), stacked when sweep lengths match, otherwise as lists.
+
+    Parameters
+    ----------
+    file_path : str
+        Path to the ``.nwb`` file.
+    """
 
     def __init__(self, file_path):
         with h5py.File(file_path,  "r") as f:
@@ -117,6 +133,16 @@ class old_nwbFile(object):
 
 
 class nwbFile(object):
+    """NWB loader that keeps only sweeps matching ``global_stim_names``.
+
+    Sweep data is exposed at ``dataX`` (s), ``dataY`` (mV), and ``dataC``
+    (pA), stacked when sweep lengths match, otherwise as lists.
+
+    Parameters
+    ----------
+    file_path : str
+        Path to the ``.nwb`` file.
+    """
 
     def __init__(self, file_path):
         with h5py.File(file_path,  "r") as f:
@@ -170,6 +196,12 @@ class nwbFile(object):
         return
 
 class stim_names:
+    """Include/exclude substrings used to filter sweeps by stimulus description.
+
+    The module-level instance ``global_stim_names`` is consulted by
+    :func:`check_stimulus`; mutate its ``stim_inc`` / ``stim_exc`` lists to
+    change sweep selection.
+    """
     stim_inc = ['long', '1000']
     stim_exc = ['rheo', 'Rf50_']
     def __init__(self):
@@ -179,6 +211,7 @@ class stim_names:
 
 global_stim_names = stim_names()
 def check_stimulus(stim_desc):
+    """Return True if a stimulus description passes the global include/exclude filters."""
     try:
         stim_desc_str = stim_desc.decode()
     except:

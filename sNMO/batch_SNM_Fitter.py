@@ -1,11 +1,17 @@
-''' Batch Single Neuron Model Fitting Script. Specficially focused for a
-___________
-Intended to be run from the command line with arguments. 
+''' Batch Single Neuron Model Fitting Script.
+
+Intended to be run from the command line with arguments.
+
 Input ARGS:
+
 --inputFolder (path or str): Folder of NWB's to be fit with single neuron model
+
 --outputFolder (path or str): Output folder of results
+
 (optional)
+
 --optimizer (str): one of 'ng' (nevergrad), 'skopt' (scikit-optimizer), or 'snpe' (deep learning)
+
 --parallel (int): Number of threads to fit with (one cell per thread). [-1, 0, 1 will be not run in parallel]
 '''
 import argparse
@@ -17,9 +23,9 @@ import pandas as pd
 from brian2 import *
 from joblib import Parallel, delayed
 import json
-import snm_fit as snm_fit
-from loadNWB import *
-import utils as ut
+from . import snm_fit
+from .utils.loadNWB import *
+from . import utils as ut
 script_path = os.path.dirname(os.path.realpath(__file__))
 logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger()
@@ -28,11 +34,26 @@ ut.utils.DEBUG = True
 
 @ut.DEBUG_WRAPPER
 def fit_cell(fp, optimizer, optimizer_settings, rounds=50, batch_size=500) -> pd.DataFrame:
-    '''This is the primairy pass thru for cell fitting. It essentially takes a file path and optimizer keyword and tries to fit the cell
-    _____
-    takes:
-    fp (str): a file path arguement pointing towards a single nwb
-    optimizer (str): the string stating which optimizer to use'''
+    """Primary pass-through for cell fitting: fit one file with the chosen optimizer.
+
+    Parameters
+    ----------
+    fp : str
+        File path pointing to a single NWB/ABF file.
+    optimizer : str
+        Optimizer backend to use.
+    optimizer_settings : dict
+        Optimizer settings, including model constraints.
+    rounds : int, optional
+        Number of optimization rounds, by default 50.
+    batch_size : int, optional
+        Candidates per round, by default 500.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Best-fit parameters with an ``id`` column.
+    """
 
     cell_id = fp.split("\\")[-1].split(".")[0]
     temp_df = snm_fit.snmFitter().run_optimizer(fp, optimizer_settings, rounds=rounds, batch_size=batch_size, optimizer=optimizer)
@@ -42,12 +63,15 @@ def fit_cell(fp, optimizer, optimizer_settings, rounds=50, batch_size=500) -> pd
 
 
 def main(args, optimizer_settings):
-    ''' This is the primairy function called upon callling the script from command line. This handles
-    looking thru the folders for nwb files to fit. 
-    ________
-    takes:
-    args (dict): these are the args passed in by the command line
-    '''
+    """Command-line entry point: scan the input folder and fit all unfitted files.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command-line arguments.
+    optimizer_settings : dict
+        Optimizer settings, including model constraints.
+    """
     _path = [*glob.glob(args.inputFolder + '*.nwb'), *glob.glob(args.inputFolder + '*.abf')] #Glob allows unix like indexing. This tells it to look for all nwb files in the folder 
     prefit = glob.glob(args.outputFolder + '**//*.csv', recursive=True) #
     prefit_ids = [os.path.basename(x).split("_s")[0] for x in prefit]
