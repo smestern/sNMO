@@ -132,3 +132,17 @@ def test_custom_model_dict():
     assert not codes(validate_constraints(custom, ok), ERROR)
     missing_tau = {"EL": [-80, -60], "R": [50, 500], "units": ["mV", "Mohm"]}
     assert ("unconstrained-zero-div", "tau") in codes(validate_constraints(custom, missing_tau), ERROR)
+
+
+def test_packaged_blocks_have_no_errors():
+    from sNMO.sbi_tools.config import load_optimizer_settings
+    settings = load_optimizer_settings()
+    assert set(settings["constraints"]) == {"adEx", "asqEx", "adIF", "cadEx"}
+    for name, block in settings["constraints"].items():
+        issues = validate_constraints(name, block)
+        assert not codes(issues, ERROR), f"{name}:\n{format_issues(issues)}"
+    # the corrected blocks are clean; asqEx keeps its (expected) tauVT stiffness warning
+    assert not validate_constraints("adIF", settings["constraints"]["adIF"])
+    assert not validate_constraints("cadEx", settings["constraints"]["cadEx"])
+    assert codes(validate_constraints("asqEx", settings["constraints"]["asqEx"])) == {("euler-stiff", "tauVT")}
+    assert settings["sbi"] == {"prefit_posterior": None, "rounds": 150, "log_scale": []}
