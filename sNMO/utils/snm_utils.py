@@ -159,8 +159,6 @@ def compute_rmp(dataY, dataC):
     except:
         deflection = -1
     rmp1 = np.nanmean(dataY[:, :deflection])
-    rmp2 = mode(dataY[:, :deflection], axis=None)[0][0]
-
     return rmp1
 
 def find_stim_changes(dataI):

@@ -42,6 +42,11 @@ class brian2_model(object):
         ## Default Values
         self.N = 1
         self._run_time = 3
+        # Optional integration / recording timesteps (ms). None keeps the
+        # historical behaviour: integrate on Brian2's defaultclock and record
+        # at the data dt (``self.dt``).
+        self.sim_dt = None
+        self.record_dt = None
 
         # Load and validate the model dict
         if isinstance(model, str):
@@ -108,6 +113,7 @@ class brian2_model(object):
             refractory=self._model['refractory'],
             method=self._model['method'],
             namespace=ta_namespace,
+            dt=self.sim_dt * ms if getattr(self, 'sim_dt', None) else None,
         )
 
         # Inject matching parameters from self.__dict__ into the NeuronGroup state
@@ -125,7 +131,8 @@ class brian2_model(object):
 
         # Monitors
         M = SpikeMonitor(P)
-        V = StateMonitor(P, self._record_vars, record=True, dt=self.dt * ms, when='start')
+        record_dt = getattr(self, 'record_dt', None) or self.dt
+        V = StateMonitor(P, self._record_vars, record=True, dt=record_dt * ms, when='start')
         run(self._run_time * second)
         return M, V
 

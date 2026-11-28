@@ -14,3 +14,5 @@ joblib/
 *.pkl
 *.svg
 error/CADEX_MODEL.code-workspace
+/posteriors/
+*.pt
