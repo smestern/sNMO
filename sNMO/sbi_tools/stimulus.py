@@ -324,6 +324,9 @@ def align_recording_to_protocol(X, Y, C, protocol, spike_times=None, amplitude_t
         raise ValueError("X, Y and C have different numbers of sweeps")
     if spike_times is not None and len(spike_times) != len(Xs):
         raise ValueError(f"spike_times has {len(spike_times)} sweeps, recording has {len(Xs)}")
+    for k, (x, y, c) in enumerate(zip(Xs, Ys, Cs)):
+        if not (len(x) == len(y) == len(c)):
+            raise ValueError(f"Sweep {k}: X, Y and C have different lengths ({len(x)}, {len(y)}, {len(c)})")
     steps = [detect_step(c) for c in Cs]
     measured = np.array([s["amplitude"] for s in steps])
 

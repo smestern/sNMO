@@ -680,8 +680,9 @@ def plot_trace(param_dict, model):
         spikes, traces = model.run_current_sweep(x)
         plot(realX[x,:], traces.v[0] /mV, label="Sim sweep {x}", c='r', alpha=0.5, zorder=9999)
         plot(realX[x,:], realY[x,:], label=f"Real Sweep {x}", c='k')
-        if len(spikes.t) > 0:
-            scatter(spikes.t, np.full(spikes.t.shape[0], 60) ,label="Sim spike times", marker='x')
+        spike_t = np.asarray(spikes.t[:] / second)  # VariableView has no .shape in brian2 >= 2.9
+        if len(spike_t) > 0:
+            scatter(spike_t, np.full(len(spike_t), 60), label="Sim spike times", marker='x')
     
     
     return

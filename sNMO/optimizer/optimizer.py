@@ -24,19 +24,21 @@ from skopt import Optimizer, space
 from joblib import Parallel, delayed
 
 from ..utils import *
+from ..sbi_tools.params import ParamSpace, resolve_unit
 import time
+import warnings
 
 # --- Optional: SBI + torch ---
 try:
     import torch
-    from sbi import utils as sbutils
-    from sbi import analysis
-    from sbi.inference import (SNPE, prepare_for_sbi)
-    from sbi.inference.base import infer
+    from sbi.inference import NPE
+    from sbi.neural_nets import posterior_nn
+    from sbi.utils import BoxUniform, RestrictedPrior
     sbi_loaded = True
     default_dtype = torch.float32
-except ImportError:
-    logging.warning("SBI/torch not installed. Install with: pip install sNMO[sbi]")
+except ImportError as _sbi_exc:
+    logging.warning("SBI backend unavailable (%s: %s). Install with: pip install sNMO[sbi]",
+                    type(_sbi_exc).__name__, _sbi_exc)
     sbi_loaded = False
     default_dtype = None
 
@@ -211,7 +213,7 @@ class NG_optimizer(snMOptimizer):
     """
     def __init__(self, params_dict, batch_size, rounds, optimizer, nevergrad_kwargs={}, batch_trials=True, include_units=True, parallel_jobs=1):
         #Build Params
-        self._units = [globals()[x] for x in params_dict.pop('units')]
+        self._units = [resolve_unit(x) for x in params_dict.pop('units')]
         self._params = OrderedDict(params_dict)
         self._build_params_space()
         #intialize the optimizer
@@ -380,245 +382,291 @@ if not sbi_loaded:
     SBI_optimizer = None
 else:
   class SBI_optimizer(snMOptimizer):
-    """Simulation-based-inference (SBI/SNPE) 'optimizer'.
+    """Simulation-based-inference (NPE) 'optimizer'.
 
-    Wraps SNPE posterior estimation in the ask/tell interface: ``ask``
-    samples candidates from the current proposal (prior or restricted
-    posterior), ``tell`` trains the density estimator on the returned
-    errors, and ``get_result`` extracts the MAP (or highest-log-prob)
-    parameter set. Supports loading a prefit posterior and conditional
-    sampling with fixed parameters.
+    Wraps sequential NPE in the ask/tell interface. ``ask`` samples from the
+    current proposal: the prior, or a truncated prior (``RestrictedPrior``)
+    around the latest posterior at ``x_obs``. ``tell`` trains on the returned
+    feature vectors, and ``get_result`` gives the MAP (or highest log-prob
+    sample) of the latest posterior.
+
+    Proposals always wrap the *base* prior (TSNPE), so every round can use the
+    first-round (maximum-likelihood) loss. A prefit amortized posterior
+    (a ``PosteriorBundle``, ``*_bundle.pt``, ``*_post.pkl`` or a directory)
+    replaces the prior as the first proposal, and with ``rounds=0`` it is the
+    result.
+
+    Parameters live in theta space internally (log10 for log-scaled
+    parameters); ``ask`` and ``get_result`` always return physical Quantities.
     """
-    def __init__(self, params_dict, batch_size, rounds, x_obs=None, n_initial_sim=1000, prefit_posterior=None, sample_conditional=None, parallel_jobs=1):
-        """ An SBI 'optimizer' which allows simple generation of a posterior, or multi-round inference to focus on a particular sample.
-
-        Args:
-            params_dict (dict): a dict containing the parameters to be optimized in high-low pairs
-            batch_size (int): the batch size of the inference rounds
-            rounds (int): number of inference rounds
-            x_obs (ndarray, optional): the default x observation to be used for inference. Defaults to None.
-            n_initial_sim (int, optional): number of initial points to sample from the prior. Defaults to 1500.
-            prefit_posterior (str, optional): a file path pointing to a previously built prior distro. If None, prior will be built from scratch. Defaults to None.
-            sample_conditional (bool, optional): whether to sample from the posterior or use the prior. Defaults to True.
+    def __init__(self, params_dict, batch_size, rounds, x_obs=None, n_initial_sim=1000, prefit_posterior=None,
+                 sample_conditional=None, parallel_jobs=1, density_estimator='maf', z_score_x='independent',
+                 log_scale=(), thresholder_quantile=1e-4, thresholder_samples=1_000_000, simulator=None,
+                 output_dir='output', plot=True, training_kwargs=None, warm_start=True):
         """
-        self._units = [globals()[x] for x in params_dict.pop('units')]
-        self._params = OrderedDict(params_dict)
-        self._build_params_space()
-        #intialize the optimizer
-        
+        Args:
+            params_dict (dict): ``{name: [low, high], ..., 'units': [...]}`` constraints.
+            batch_size (int): simulations per round after the first.
+            rounds (int): inference rounds run by :meth:`fit`.
+            x_obs (array, optional): observation (feature vector) to focus on.
+            n_initial_sim (int): simulations in the first round when there is no prefit posterior.
+            prefit_posterior: bundle / path / posterior from ``sNMO.create_posterior``. Parameter names
+                must match the constraints (raises ``ValueError``); differing bounds warn and the bundle wins.
+            sample_conditional: not supported anymore (raises ``NotImplementedError``).
+            density_estimator (str): sbi density estimator for the sequential rounds.
+            z_score_x (str): z-scoring of x for the density estimator.
+            log_scale: log-scaled parameter names, or "auto" (ignored with a bundle: its space wins).
+            thresholder_quantile (float): density quantile that bounds the truncated proposals.
+            thresholder_samples (int): samples used to estimate that quantile.
+            simulator: callable ``theta_phys (n, d) -> x (n, F)`` (e.g. ``BrianFeatureSimulator``) used by
+                :meth:`fit`; defaults to the bundle's simulator, else ``model.build_feature_curve``.
+            output_dir (str): where :meth:`fit` writes its figures.
+            plot (bool): write per-round figures in :meth:`fit`.
+            training_kwargs (dict): extra kwargs for ``NPE.train``.
+            warm_start (bool): with a prefit bundle and no custom ``simulator``, add the bundle's stored
+                prior simulations (<= 1000) as round-0 training data, so the sequential estimator does not
+                start from a single small round. Valid for truncated-prior NPE (same first-round loss).
+        """
+        if sample_conditional is not None:
+            raise NotImplementedError("sample_conditional is no longer supported; fix parameters in the prior "
+                                      "(create_posterior prior.fixed) instead")
+        from ..sbi_tools.posterior import load_posterior_any
+
+        block = dict(params_dict)
+        self.param_space = ParamSpace.from_constraints(block, log_scale=log_scale)
+        self.bundle = None
+        self.prefit = False
+        if prefit_posterior is not None:
+            logging.debug('Loading prefit posterior from {}'.format(prefit_posterior))
+            bundle = load_posterior_any(prefit_posterior, fallback_space=self.param_space)
+            if bundle.names != self.param_space.names:
+                raise ValueError(f"Prefit posterior parameters {bundle.names} do not match the constraint "
+                                 f"parameters {self.param_space.names}")
+            if not bundle.param_space.bounds_close(self.param_space):
+                warnings.warn(f"Prefit posterior space {bundle.param_space} differs from the constraints "
+                              f"{self.param_space}; using the posterior's", stacklevel=2)
+            self.param_space = bundle.param_space
+            self.bundle = bundle
+            self.prefit = True
+        self._params = OrderedDict((s.name, [s.low, s.high]) for s in self.param_space.specs)
+        self._units = self.param_space.unit_objects()
+        self.params = self.param_space.prior()  # BoxUniform over theta space: the base prior
+
         self.n_initial_sim = n_initial_sim
-        
         self.rounds = rounds
         self.batch_size = batch_size
-        self.optimizer = SNPE
-        self.posts = [] #will contain the generated posterior distributions. first item should be the prior
-
-        if prefit_posterior is not None:
-            logging.debug('Loading previous posterior from {}'.format(prefit_posterior))
-            #if the user supplies a prefit posterior, load it
-            with open(prefit_posterior, "rb") as f:
-                pf = pkl_load(f)
-                self.posts.append(pf)
-                self.proposal = pf
-                self.prefit = True
-            #load the dense est path
-            with open(prefit_posterior.replace('_post.pkl', '_dens_est.pkl'), "rb") as f:
-                self.dense_est = pkl_load(f)
-            #load the prior
-            with open(prefit_posterior.replace('_post.pkl', '_prior.pkl'), "rb") as f:
-                self.params = pkl_load(f)
-            #load the data
-            
-            #self.data = np.load(prefit_posterior.replace('_post.pkl', '_params_ds.npy'))
-            #load the theta
-            #self.theta = np.load(prefit_posterior.replace('_post.pkl', '_theta_ds.npy'))
-            
-        else:
-            self.proposal = self.params #our current proposal will be the prior
-            self.posts.append(self.params) #add the prior to the list of posterior distributions
-            self.prefit = False
-
-        #set the initial x_obs
+        self.parallel_jobs = parallel_jobs
+        self.thresholder_quantile = thresholder_quantile
+        self.thresholder_samples = int(thresholder_samples)
+        self.simulator = simulator
+        self.output_dir = output_dir
+        self.plot = plot
+        self.training_kwargs = dict(training_kwargs or {})
+        self.optimizer = NPE
+        self.opt = NPE(prior=self.params, density_estimator=posterior_nn(model=density_estimator, z_score_x=z_score_x),
+                       show_progress_bars=False)
+        self.posteriors = [self.bundle.posterior] if self.prefit else []
+        self.warm_start_rows = 0
+        if (warm_start and self.prefit and simulator is None and self.bundle.theta_sample is not None
+                and self.bundle.x_sample is not None):
+            th = torch.as_tensor(self.bundle.theta_sample, dtype=default_dtype)
+            xs = torch.as_tensor(self.bundle.x_sample, dtype=default_dtype)
+            self.opt.append_simulations(th, xs, exclude_invalid_x=True)  # prior draws: round 0
+            self.warm_start_rows = int(len(th))
+        self.proposal = self.params
+        self.proposals = [self.params]
+        self._rounds_trained = 0
+        self.x_obs = None
+        self._x_t = None
+        self.theta_list = None
+        self.param_list = None
         if x_obs is not None:
-            self.x_obs = x_obs
-            try:
-                self.proposal.set_default_x(x_obs)
-                self.params.set_default_x(x_obs)
-            except:
-                logging.debug("x_obs not compatible with the proposal")
+            self.set_x(x_obs)
 
-        #intialize the 'optimizer' in this case a SNPE
-        budget = (rounds * batch_size)
-        self.opt = self.optimizer(prior=self.params, density_estimator=sbutils.posterior_nn(model='maf', z_score_x=None))    
-        self._bool_sim_run = False #flag to indicate whether or not the sim has been run this is to run many points on the intial prior
-        
-        if sample_conditional is not None and self.prefit:
-            #if we have a prefit and the user wants to sample conditional, then we need to set the posterior to the prefit
-            #self.proposal = self.opt.build_posterior(self.dense_est, sample_with='mcmc') #
-            self.proposal.set_default_x(x_obs)
-            #if the user wants to sample conditionally we need to use the new interface
-            self.sample = self._sample_conditional
-            self._conditional_constraints = sample_conditional #create the conditional funct etc
-            
-        else:
-            self.sample = self._sample
-
+    @property
+    def posts(self):
+        """Back-compat alias: posteriors so far (the prior if none yet)."""
+        return self.posteriors if self.posteriors else [self.params]
 
     def set_x(self, x):
-        """Sets the default X observation for the current proposal
+        """Set the observation (shape ``(features,)`` or ``(1, features)``).
 
-        Args:
-            x (ndarray): the x observation as a numpy array in the shape of (features,) or (1, features)
+        Validated with the bundle's ``check_x`` when there is a prefit posterior.
         """
+        x = np.asarray(x.detach().cpu().numpy() if hasattr(x, 'detach') else x, dtype=float).reshape(-1)
+        if self.bundle is not None:
+            self.bundle.check_x(x)
         self.x_obs = x
-        self.proposal.set_default_x(self.x_obs)
+        self._x_t = torch.as_tensor(x, dtype=default_dtype).reshape(1, -1)
+        for p in self.posteriors:
+            p.set_default_x(self._x_t)
+        if self.prefit and self._rounds_trained == 0:
+            self.proposal = self._restricted(self.posteriors[-1])
+            self.proposals = [self.params, self.proposal]
+
+    def _require_x(self):
+        if self._x_t is None:
+            raise ValueError("No observation set: pass x_obs or call set_x() first")
+
+    def _density_thresholder(self, posterior):
+        """Same rule as ``sbi.utils.get_density_thresholder`` (keep the 1 - quantile highest-density
+        region), but quiet and on the unnormalized log-density: normalization only shifts log_prob by a
+        constant, so the region is identical without the Monte Carlo leakage estimate on every call."""
+        x_t = self._x_t
+        n = self.thresholder_samples
+        with torch.no_grad():
+            samples = posterior.sample((n,), x=x_t, show_progress_bars=False)
+            lp = posterior.log_prob(samples, x=x_t, norm_posterior=False)
+        threshold = torch.sort(lp).values[int(self.thresholder_quantile * n)]
+
+        def accept(theta):
+            with torch.no_grad():
+                return (posterior.log_prob(theta, x=x_t, norm_posterior=False) > threshold).bool()
+        return accept
+
+    def _restricted(self, posterior):
+        """Truncated *base* prior around ``posterior`` at x_obs (never chains proposals)."""
+        posterior.set_default_x(self._x_t)
+        return RestrictedPrior(self.params, self._density_thresholder(posterior), posterior=posterior,
+                               sample_with='sir')
 
     def _build_params_space(self):
-        """ Internal function to build params space in a way expected of SBI (box uniform)
-        """
-        ## Params should be a boxuniform
-        lower_bound = []
-        upper_bound = []
-        for key, var in self._params.items():
-            lower_bound.append(var[0])
-            upper_bound.append(var[1])
-        self.params = sbutils.BoxUniform(low=torch.tensor(lower_bound, dtype=default_dtype), high=torch.tensor(upper_bound, dtype=default_dtype)) #The SNPE-SBI wants the data in torch tensors which
+        """Kept for back-compat: rebuild the BoxUniform prior from ``param_space``."""
+        self.params = self.param_space.prior()
+
+    def _sample_theta(self, n, proposal=None):
+        proposal = self.proposal if proposal is None else proposal
+        if isinstance(proposal, RestrictedPrior):
+            return proposal.sample((int(n),), show_progress_bars=False, print_rejected_frac=False)
+        return proposal.sample((int(n),))
 
     def ask(self, n_points=None):
-        """ Ask for new points based on the current proposal (either the prior or a focused backend)
-
-        Args:
-            n_points (int, optional): Number of points to sample. If none, defaults to pre-provided batch_size. Defaults to None.
+        """Sample candidates from the current proposal.
 
         Returns:
-            points (dict): a dictonary of sampled points structured as {"param_name": numpy array of shape (points,)}
+            dict: ``{name: Quantity array of shape (n_points,)}`` in physical units. The physical
+            values are also kept in ``self.param_list`` (n, d) and theta values in ``self.theta_list``.
         """
         if n_points is None:
             n_points = self.batch_size
-        if self._bool_sim_run == False:
-            self.proposal.sample_with_mcmc = False
-            self._bool_sim_run = True
-        else:
-            self.proposal.sample_with_mcmc = False
-        self.param_list = self.sample((n_points,), self.proposal)
-        self.param_dict = {}
-        for row, (key, value) in zip(self.param_list.T, self._params.items()):
-            self.param_dict[key] = row
-        for i, (key, val) in enumerate(self.param_dict.items()):
-            self.param_dict[key] = val * self._units[i]
+        theta = self._sample_theta(n_points).to(default_dtype)
+        self.theta_list = theta
+        self.param_list = self.param_space.to_physical(theta)
+        self.param_dict = self.param_space.to_quantities(self.param_list)
         return self.param_dict
 
     def tell(self, points, errors):
-        """Train the density estimator on the last batch and restrict the proposal.
+        """Train on the last asked batch and truncate the next proposal around the new posterior.
 
         Parameters
         ----------
         points : Any
             Unused; the internally stored asked points are used.
-        errors : numpy.ndarray
-            Observation/error vector per candidate.
+        errors : array (n_points, n_features)
+            Feature vectors (sbi's x) of the asked candidates.
         """
-        assert errors.shape[0] == len(self.param_list)
-        dens_est = self.opt.append_simulations(torch.tensor(self.param_list, dtype=default_dtype), torch.tensor(errors, dtype=default_dtype), proposal=self.proposal).train(force_first_round_loss=True)
-        
-        #for multi round inference we need a restricted prior
-        posterior = self.opt.build_posterior(dens_est).set_default_x(self.x_obs)
-        restriction = sbutils.get_density_thresholder(posterior, quantile=1e-4)
-        restricted_prior = sbutils.RestrictedPrior(self.proposal, restriction)
-        self.posts.append(restricted_prior)
-        self.proposal = restricted_prior
-        return
+        self._require_x()
+        x = torch.as_tensor(np.asarray(errors, dtype=np.float32))
+        if x.ndim == 1:
+            x = x.reshape(-1, 1)
+        assert x.shape[0] == len(self.theta_list), "tell() needs one row per asked point"
+        self.opt.append_simulations(self.theta_list, x, proposal=self.proposal, exclude_invalid_x=True)
+        kw = dict(force_first_round_loss=True, show_train_summary=False)
+        kw.update(self.training_kwargs)
+        dens_est = self.opt.train(**kw)
+        posterior = self.opt.build_posterior(dens_est)
+        posterior.set_default_x(self._x_t)
+        self.posteriors.append(posterior)
+        self._rounds_trained += 1
+        self.proposal = self._restricted(posterior)
+        self.proposals.append(self.proposal)
 
-    def get_result(self, points=50, from_cache=False, use_map=True):
-        """Return the best parameter set from the latest posterior.
+    def sample_posterior(self, n=1000, physical=True):
+        """Samples from the latest posterior at x_obs (physical units unless ``physical=False``)."""
+        self._require_x()
+        if not self.posteriors:
+            raise RuntimeError("No posterior yet: call tell() first or pass prefit_posterior")
+        s = self.posteriors[-1].sample((int(n),), x=self._x_t, show_progress_bars=False)
+        return self.param_space.to_physical(s) if physical else s
+
+    def get_result(self, points=50, from_cache=False, use_map=True, map_kwargs=None):
+        """Best parameter set of the latest posterior, as ``{name: Quantity}``.
 
         Parameters
         ----------
-        points : int, optional
-            Number of posterior samples when not using MAP, by default 50.
-        from_cache : bool, optional
-            Reuse the last asked samples instead of resampling, by default
-            False.
-        use_map : bool, optional
-            Return the posterior MAP rather than the highest-log-prob
-            sample, by default True.
-
-        Returns
-        -------
-        dict
-            Best-fit parameters with Brian2 units attached.
+        points : int
+            Posterior samples to score when ``use_map`` is False.
+        from_cache : bool
+            Score the last asked samples instead of new posterior samples.
+        use_map : bool
+            Return the posterior MAP (gradient ascent) instead of the best sample.
+        map_kwargs : dict, optional
+            Passed to ``DirectPosterior.map`` (e.g. ``num_iter``, ``num_init_samples``).
         """
-        self.posts[-1].sample_with_mcmc = True
-        #if the user asks, use MAP
+        self._require_x()
+        if not self.posteriors:
+            raise RuntimeError("No posterior yet: call tell() first or pass prefit_posterior")
+        post = self.posteriors[-1]
+        post.set_default_x(self._x_t)
         if use_map:
-            self.posts[-1].sample_with_mcmc = True
-            params = self.posts[-1].map().numpy()
+            kw = dict(show_progress_bars=False)
+            kw.update(map_kwargs or {})
+            theta = post.map(**kw).reshape(-1)
         else:
-            if from_cache:
-                #if from cache just use the last sampled points
-                posterior_samples = torch.tensor(self.param_list, dtype=default_dtype)
+            if from_cache and self.theta_list is not None:
+                samples = self.theta_list
             else:
-                posterior_samples = self.sample((points,), self.posts[-1]) #sample 500 points
-            self.x_posterior_samples = posterior_samples
-            log_prob = self.posts[-1].log_prob(posterior_samples.astype(np.float32)).numpy()  # get the log prop of these points
-            params = posterior_samples[np.argmax(log_prob)] #Take the sample with the highest log prob
-        res_dict = {}
-        for i, (key, val) in enumerate(self._params.items()):
-            res_dict[key] = params[i] * self._units[i]
-        return res_dict
+                samples = post.sample((int(points),), show_progress_bars=False)
+            self.x_posterior_samples = samples
+            with torch.no_grad():
+                log_prob = post.log_prob(samples, norm_posterior=False)
+            theta = samples[int(torch.argmax(log_prob))]
+        phys = self.param_space.to_physical(theta.detach().cpu().numpy())
+        return {name: phys[i] * u for i, (name, u) in enumerate(zip(self.param_space.names, self._units))}
+
+    def _simulate(self, model, n):
+        sim = self.simulator
+        if sim is None and self.bundle is not None and self.bundle.protocol is not None and 'model' in self.bundle.meta:
+            sim = self.simulator = self.bundle.simulator()
+        if sim is not None:
+            return sim.simulate(self.param_list) if hasattr(sim, 'simulate') else np.asarray(sim(self.param_list))
+        model.set_params({'N': n})
+        return model.build_feature_curve(self.param_dict)
 
     def fit(self, model, id='default'):
-        """Run the full multi-round inference loop against a Brian2 model.
+        """Run ``rounds`` of sequential inference; returns :meth:`get_result`.
 
-        Parameters
-        ----------
-        model : brian2_model
-            Model with real data attached; simulated via
-            ``build_feature_curve``.
-        id : str, optional
-            Identifier used in progress prints and output filenames.
+        Simulates with ``self.simulator`` (default: the prefit bundle's), or
+        ``model.build_feature_curve`` when neither is available.
         """
-        min_ar = []
+        self._require_x()
+        if self.plot:
+            os.makedirs(self.output_dir, exist_ok=True)
         print(f"== Starting Optimizer with {self.rounds} rounds ===")
         for i in np.arange(self.rounds):
             print(f"[CELL {id}] - iter {i} start")
-            model.set_params({'N': self.batch_size, 'refractory':0})
             t_start = time.time()
-            if i == 0:
-                #for the first round we ask for way more points
-                param_list = self.ask(n_points=self.n_initial_sim)
-                model.set_params({'N': self.n_initial_sim, 'refractory':0})
-            else:
-                param_list = self.ask()
-            param_dict = param_list
-            print(f"sim {(time.time()-t_start)/60} min start")
-            y = model.build_feature_curve(param_dict)
+            n = self.n_initial_sim if (i == 0 and not self.prefit) else self.batch_size
+            self.ask(n_points=n)
+            y = self._simulate(model, n)
             print(f"sim {(time.time()-t_start)/60} min end")
-            self.tell(param_list, y) ##Tells the optimizer the param - error pairs so it can learn
-            t_end = time.time()
-            min_ar.append(np.sort(y)[:5])
-            res = self.get_result(from_cache=False)
-            #try:
-            #analysis.plot.pairplot(self.x_posterior_samples, labels=[x for x in self._params.keys()])
-            plt.savefig(f"output//{id}_{i}_pairplot.png")
-            plot_trace(res, model)
-                
-            plt.savefig(f"output//{id}_{i}_fit_vm.png")
-            plot_IF(res, model)
-                
-            plt.savefig(f"output//{id}_{i}_fit_IF.png")
+            self.tell(self.param_dict, y)
+            res = self.get_result(use_map=False, points=500)
+            if self.plot and model is not None and getattr(model, 'realX', None) is not None:
+                try:
+                    plot_trace(res, model)
+                    plt.savefig(os.path.join(self.output_dir, f"{id}_{i}_fit_vm.png"))
+                    plot_IF(res, model)
+                    plt.savefig(os.path.join(self.output_dir, f"{id}_{i}_fit_IF.png"))
+                    plot_feature_curve(self.x_obs, model, res)
+                    plt.savefig(os.path.join(self.output_dir, f"{id}_{i}_feature_curve.png"))
+                except Exception as exc:  # plots must not stop a fit
+                    logging.warning("Plotting failed in round %s: %s", i, exc)
+            valid = np.isfinite(np.asarray(y, dtype=float)).all(axis=1)
+            print(f"[CELL {id}] - iter {i} excuted in {(time.time()-t_start)/60} min "
+                  f"({valid.mean():.0%} valid simulations)")
+        return self.get_result()
 
-            plot_feature_curve(self.x_obs, model, res)
-            plt.savefig(f"output//{id}_{i}_feature_curve.png")
-                #os.remove(f"output//{id}_{i-1}_fit_vm.png")
-                #os.remove(f"output//{id}_{i-1}_fit_IF.png")
-            #except:
-               # pass
-            #if len(min_ar) > 5:
-                 #if _check_min_loss_gradient(min_ar, num_no_improvement=25, threshold=1e-5) == False:
-                  #   break
-            print(f"[CELL {id}] - iter {i} excuted in {(t_end-t_start)/60} min, with error {np.amin(y)} ") #
-        
     def fi_passthru(self, args):
             """Simulator passthrough for SBI: torch params in, FI-curve features out.
 
@@ -638,38 +686,6 @@ else:
             self.model.set_params({'N': args.numpy().shape[0]})
             out = np.nan_to_num(np.hstack((self.model.build_FI_curve(dict_in))).reshape(args.numpy().shape[0], -1), posinf=0, neginf=0)
             return torch.tensor(out, dtype=default_dtype)
-
-    def _sample(self, N, proposal):
-        return proposal.sample(N).detach().numpy()
-    
-    def _sample_conditional(self, N, proposal):
-        #proposal = 
-        return self._construct_conditional_from_proposal(proposal, N)
-
-    def _construct_conditional_from_proposal(self, proposal, N):
-        #construct our fixed params
-        fixed_params = []
-        fixed_params_indicator = []
-        for i, (key, val) in enumerate(self._params.items()):
-            if key in self._conditional_constraints.keys():
-                fixed_params.append(self._conditional_constraints[key])
-                
-            else:
-                fixed_params.append(val[0])
-                fixed_params_indicator.append(i)
-        # put them in torch
-        fixed_params = torch.tensor(np.array(fixed_params), dtype=default_dtype)
-        fixed_params_indicator = torch.tensor(np.array(fixed_params_indicator), dtype=torch.int64)
-
-        sample = proposal.sample_conditional(N, fixed_params, fixed_params_indicator, ).detach().numpy()
-        #now we need to put the fixed params back in
-        conditions_ =[]
-        for i, (key, val) in enumerate(self._params.items()):
-            if key in self._conditional_constraints.keys():
-                conditions_.append(np.full(N, self._conditional_constraints[key]))
-        conditions_ = np.vstack(conditions_)
-        sample = np.hstack((conditions_.T, sample))
-        return sample
 
 if ax_loaded:
     class Ax_optimizer():
@@ -714,8 +730,8 @@ if ax_loaded:
                     return {"name": str(trial.index), "snm_error": self.parent_obj._error}
 
         def __init__(self, params_dict, batch_size, rounds, device_gp='cuda', num_sobol=3,parallel_jobs=1):
-            
-            self._units = [globals()[x] for x in params_dict.pop('units')]
+
+            self._units = [resolve_unit(x) for x in params_dict.pop('units')]
             self._params = OrderedDict(params_dict)
             self._build_params_space()
             self.rounds = rounds

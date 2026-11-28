@@ -30,9 +30,7 @@ from scipy import stats
 
 try:
     import torch
-    from sbi import utils as sbi_utils
-    from sbi.inference import SNPE, prepare_for_sbi
-    from sbi.inference.base import infer
+    import sbi  # noqa: F401  (SBI backend lives in optimizer.SBI_optimizer)
     sbi_loaded = True
 except ImportError:
     sbi_loaded = False
@@ -303,7 +301,8 @@ class snmFitter():
 # === deprecated functional code below here ===
 
 
-def run_optimizer(file, optimizer_settings, optimizer='ng', rounds=500, batch_size=500, sweep_upper_cut=None):
+def run_optimizer(file, optimizer_settings, optimizer='ng', rounds=500, batch_size=500, sweep_upper_cut=None,
+                  prefit_posterior=None):
     """Run the optimizer for a given file using user-specified params and rounds.
 
     Parameters
@@ -320,6 +319,9 @@ def run_optimizer(file, optimizer_settings, optimizer='ng', rounds=500, batch_si
         Neuron-param combos tried in parallel per round, by default 500.
     sweep_upper_cut : int, optional
         Sweep index to stop at when loading data.
+    prefit_posterior : str or PosteriorBundle, optional
+        SBI backend only: amortized posterior from ``sNMO.create_posterior``.
+        Defaults to ``optimizer_settings['sbi']['prefit_posterior']``.
 
     Returns
     -------
@@ -332,15 +334,18 @@ def run_optimizer(file, optimizer_settings, optimizer='ng', rounds=500, batch_si
     _batch_size= batch_size
     model = load_data_and_model(file, optimizer_settings, sweep_upper_cut=sweep_upper_cut) #load the 1nwb and model
     cell_id = os.path.basename(file) #grab the cell id by cutting around the file path
-    #adjust the constraints to the found CM or TAUM
-    optimizer_settings['constraints'][optimizer_settings['model_choice']]['EL'] = [model.EL*1.01, model.EL*0.99]
-    optimizer_settings['constraints'][optimizer_settings['model_choice']]['C'] = [model.C*0.75, model.C*1.25]
-    optimizer_settings['constraints'][optimizer_settings['model_choice']]['taum'] = [model.taum*0.75, model.taum*1.25]
+    #adjust the constraints to the found CM or TAUM (only for parameters the model's block constrains,
+    #so a block without e.g. taum does not gain a stray key after 'units')
+    block = optimizer_settings['constraints'][optimizer_settings['model_choice']]
+    for key, bounds in (('EL', [model.EL*1.01, model.EL*0.99]), ('C', [model.C*0.75, model.C*1.25]),
+                        ('taum', [model.taum*0.75, model.taum*1.25])):
+        if key in block:
+            block[key] = bounds
     print(f"== Loaded cell {cell_id} for fitting ==")
     if optimizer == 'skopt' or optimizer=='ng' or optimizer=='ax':
         results = optimize(model, optimizer_settings, optimizer=optimizer, id=cell_id)
-    elif optimizer == 'snpe'  or optimizer=='sbi': 
-        results = SNPE_OPT(model, optimizer_settings, id=cell_id)
+    elif optimizer == 'snpe'  or optimizer=='sbi':
+        results = SNPE_OPT(model, optimizer_settings, id=cell_id, prefit_posterior=prefit_posterior)
     results_out = results
     print("=== Saving Results ===")
     df = pd.DataFrame(results_out, index=[0])
@@ -376,7 +381,7 @@ def load_data_and_model(file, optimizer_settings, sweep_upper_cut=None):
 
     #load the data from the file
     cell_id = os.path.basename(file) #grab the cell id by cutting around the file path
-    dataX, dataY, dataC,_ = lnwb.loadFile(file_path, old=False)
+    dataX, dataY, dataC = lnwb.loadFile(file_path, old=False)
     
     #crop the data
     index_3 = np.argmin(np.abs(dataX[0,:]-2.50))
@@ -438,75 +443,90 @@ def load_data_and_model(file, optimizer_settings, sweep_upper_cut=None):
 # === fitting functions ===
 ## TODO These should be moved to a separate file, potentially a class
 
-def SNPE_OPT(model, optimizer_settings, id='nan', run_ng=True, run_ng_phase=False, run_skopt=False):
-    ''' Samples from a SNPE posterior to guess the best possible params for the data. Optionally runs the NEVERGRAD differential
-    evolution optimizer restricted to the SNPE-generated top 100 most probable parameter space following sample.
+def _resolve_prefit_path(prefit_posterior, optimizer_settings):
+    """Prefit posterior: the argument, else ``optimizer_settings['sbi']['prefit_posterior']``.
+
+    Relative paths are tried as given, then against the CWD and the package directory.
+    Returns None when no prefit posterior is configured.
+    """
+    p = prefit_posterior if prefit_posterior is not None else (optimizer_settings.get('sbi') or {}).get('prefit_posterior')
+    if p is None or not isinstance(p, (str, os.PathLike)):
+        return p
+    for cand in (p, os.path.join(os.getcwd(), p), os.path.join(os.path.dirname(os.path.abspath(__file__)), p)):
+        if os.path.exists(cand):
+            return cand
+    raise FileNotFoundError(f"Prefit posterior {p!r} not found (tried as given, in {os.getcwd()} and in the "
+                            f"sNMO package directory)")
+
+
+def SNPE_OPT(model, optimizer_settings, id='nan', run_ng=True, run_ng_phase=False, run_skopt=False,
+             prefit_posterior=None):
+    ''' Fit with the SBI backend, then optionally refine with Nevergrad inside the most probable region.
+
+    With a prefit posterior bundle (``prefit_posterior`` argument, or
+    ``optimizer_settings['sbi']['prefit_posterior']``) the observation x_o is
+    built by the bundle itself (same protocol and feature code as its
+    training simulations) and its fixed parameters are applied to the model.
+    Without one, x_o comes from ``model_feature_curve(model)``.
+
+    ``optimizer_settings['sbi']['rounds']`` sets the sequential rounds
+    (0 = use the amortized posterior as-is).
+
     takes:
     model (a brian2_model object): with the cell data loaded into the objects properties
     id (str): a string containing the cell id. For saving the fit results
-    use_post (bool): whether to use the prefit postierior (defaults to true)
-    refit_post (bool): whether to refit the prefit postierior (defaults to false)
-    run_ng (bool): whether to run a few _rounds of the optimizer after sampling from SNPE (defaults to True)
+    run_ng (bool): whether to run Nevergrad over the top posterior samples' range (defaults to True)
     '''
-    from pickle import dump, load
+    import copy
+    from .sbi_tools.params import ParamSpace
+    from .sbi_tools.posterior import load_posterior_any
 
-    import torch
-    from sbi import utils as utils
-    from sbi.inference import SNLE, SNPE
-    from sbi.inference.base import infer
+    sbi_cfg = optimizer_settings.get('sbi') or {}
+    rounds = int(sbi_cfg.get('rounds', 150))
+    log_scale = sbi_cfg.get('log_scale', [])
+    model_choice = optimizer_settings['model_choice']
+    block = copy.deepcopy(optimizer_settings['constraints'][model_choice])
 
-    global dataC
-    global dt
-    global non_spiking_sweeps
-    global N
-    # Generate the X_o (observation) uses a combination of different params
-    real_fi, real_isi = compute_FI_curve(model.spike_times, model._run_time) #Compute the real FI curve
-    real_fi = np.hstack((real_fi, real_isi))
-    real_rmp = compute_rmp(model.dataY, model.dataC)
-    real_min = []
-    real_subt = []
-    for x in  model.subthresholdSweep :
-        temp = compute_steady_hyp(model.dataY[x, :].reshape(1,-1), model.dataC[x, :].reshape(1,-1))
-        temp_min = compute_min_stim(model.dataY[x, :], model.dataX[x,:], strt=0.62, end=1.2)
-        real_subt.append(temp)
-        real_min.append(temp_min)
-    real_subt = np.array(real_subt)        
-    
-    real_min = np.hstack(real_min)
-    N = _batch_size
-    np_o = np.hstack((real_fi, real_rmp, real_subt, real_min))
-    x_o = torch.tensor(np.hstack((real_fi, real_rmp, real_subt, real_min)), dtype=torch.float32)
-    
-    
+    prefit = _resolve_prefit_path(prefit_posterior, optimizer_settings)
+    bundle = None
+    if prefit is not None:
+        bundle = load_posterior_any(prefit, fallback_space=ParamSpace.from_constraints(block, log_scale=log_scale))
+    if bundle is not None and bundle.protocol is not None:
+        # Spikes are re-detected over the whole sweep: model.spike_times stops at 1.15 s, which would cut
+        # spikes from the protocol's step window and bias the rate/ISI features.
+        x_o = bundle.observe(model.realX, model.realY, model.realC)
+        model.set_params(bundle.param_space.fixed_quantities())
+    else:
+        x_o = model_feature_curve(model)
+    if rounds == 0 and bundle is None:
+        warnings.warn("sbi.rounds=0 without a prefit posterior: the result is just a prior draw")
 
-    #model.subthresholdSweep = None
-    opt = snmOptimizer(optimizer_settings['constraints'][optimizer_settings['model_choice']], _batch_size, _rounds, 
-    backend='sbi', sbi_kwargs=dict(x_obs=x_o, prefit_posterior='ADIF_posterior_post.pkl')) #, sample_conditional={'C': model.C, 'taum': model.taum, 'EL': model.EL}
-    #set the default X, seems to speed up sampling
-    opt.rounds = 150
-    opt.fit(model, id=model.id)
-    # get top 100 samples
-     ##TODO maybe take the mode of the highest samples for each column?
-    #Take the 
-    
-    samples = opt.ask(n_points=500)
-    log_prob = opt.posts[-1].log_prob(torch.tensor(opt.param_list.astype(np.float32)), norm_posterior=False).numpy()
-    
-    top_100 = opt.param_list[np.argsort(log_prob[-10:])]
-   
-    #Now run a few _rounds of optimizer over the data
-    high = np.apply_along_axis(np.amax,0, top_100) #take the high range of each column (each column is a different parameter)
-    low = np.apply_along_axis(np.amin,0, top_100) #take the low range
-    var_pairs = np.transpose(np.vstack((low, high))) #stack them into low->pairs for each row
-    for i, (key, val) in enumerate(optimizer_settings['constraints'][optimizer_settings['model_choice']].items()):
-        if key != 'units':
-            optimizer_settings['constraints'][optimizer_settings['model_choice']][key] = [var_pairs[i][0] - 1e-14, var_pairs[i][1] + 1e-14]
+    opt = snmOptimizer(block, _batch_size, rounds, backend='sbi',
+                       sbi_kwargs=dict(x_obs=x_o, prefit_posterior=bundle, log_scale=log_scale, output_dir='output'))
+    if rounds > 0:
+        opt.fit(model, id=getattr(model, 'id', id))
+
+    # Narrow the constraints to the 10 most probable of 500 proposal samples (physical units, by name)
+    opt.ask(n_points=500)
+    post = opt.posts[-1]
+    with torch.no_grad():
+        try:
+            lp = post.log_prob(opt.theta_list, x=opt._x_t, norm_posterior=False).cpu().numpy()
+        except TypeError:  # the prior (no posterior yet) takes no x
+            lp = post.log_prob(opt.theta_list).cpu().numpy()
+    top = opt.param_list[np.argsort(lp)[-10:]]
+    low, high = top.min(axis=0), top.max(axis=0)
+    for j, name in enumerate(opt.param_space.names):
+        if name in block:
+            block[name] = [float(low[j]) - 1e-14, float(high[j]) + 1e-14]
+    optimizer_settings['constraints'][model_choice] = block
 
     if run_ng:
-        results_out = optimize(model, optimizer_settings, id=model.id)  #returns a result containing the param - error matches
+        results_out = optimize(model, optimizer_settings, id=getattr(model, 'id', id))
     elif run_ng_phase:
         results_out = biphase_opt(model, optimizer_settings)
-    
+    else:
+        results_out = opt.get_result()
     return results_out
 
 def optimize(model, optimizer_settings, optimizer='ng', id='nan'):

@@ -162,3 +162,56 @@ def test_legacy_pickles_round_trip(tiny, tmp_path):
     with pytest.raises(ValueError, match="log-scaled"):
         build_posterior(tiny_config(tmp_path / "x", tag="bad", legacy_pickles=True,
                                     diagnostics={"pairplot": False, "sbc": False}), from_sims=str(out / "sims"))
+
+
+# ---------------------------------------------------------------- SBI_optimizer consumer
+
+def _x_obs(out):
+    x = np.load(out / "sims" / "x.npy")
+    return x[np.all(np.isfinite(x), axis=1)][0]
+
+
+def test_sbi_optimizer_with_prefit_bundle(tiny):
+    from brian2 import Quantity, mV, ms, ohm
+    from sNMO.optimizer.optimizer import SBI_optimizer
+    out, _, b = tiny
+    opt = SBI_optimizer(dict(LIF_CONSTRAINTS), batch_size=40, rounds=1, x_obs=_x_obs(out),
+                        prefit_posterior=str(out / "tiny_bundle.pt"), log_scale=["R", "tau"],
+                        thresholder_samples=20_000, training_kwargs={"max_num_epochs": 5}, plot=False)
+    assert opt.prefit and opt.param_space == b.param_space
+    assert opt.warm_start_rows == len(b.theta_sample) > 0
+    q = opt.ask()
+    assert set(q) == {"EL", "R", "tau"}
+    assert q["EL"].dim == mV.dim and q["R"].dim == ohm.dim and q["tau"].dim == ms.dim
+    assert q["EL"].shape == (40,)
+    assert np.all(b.param_space.in_bounds(opt.param_list))
+    x = b.simulator(codegen_target="numpy").simulate(opt.param_list)
+    opt.tell(q, x)
+    assert len(opt.posteriors) == 2 and opt.posts is opt.posteriors
+    res = opt.get_result(use_map=False, points=100)
+    assert set(res) == {"EL", "R", "tau"}
+    assert all(isinstance(v, Quantity) for v in res.values())
+    assert res["R"].dim == ohm.dim
+    res_map = opt.get_result(map_kwargs={"num_iter": 10, "num_init_samples": 50, "num_to_optimize": 5})
+    assert res_map["tau"].dim == ms.dim
+    assert opt.sample_posterior(20).shape == (20, 3)
+
+
+def test_sbi_optimizer_amortized_only_and_errors(tiny):
+    from sNMO.optimizer.optimizer import SBI_optimizer, snmOptimizer
+    out, _, b = tiny
+    opt = snmOptimizer(dict(LIF_CONSTRAINTS), 10, 0, backend="sbi",
+                       sbi_kwargs=dict(x_obs=_x_obs(out), prefit_posterior=b, thresholder_samples=20_000))
+    res = opt.get_result(use_map=False, points=50)        # no rounds: the amortized posterior answers
+    assert set(res) == set(b.names)
+    renamed = {"EL": [-80, -60], "Rm": [50, 500], "tau": [5, 50], "units": ["mV", "Mohm", "ms"]}
+    with pytest.raises(ValueError, match="do not match"):
+        SBI_optimizer(renamed, 10, 1, prefit_posterior=b)
+    with pytest.warns(UserWarning, match="differs from the constraints"):
+        SBI_optimizer({**LIF_CONSTRAINTS, "EL": [-90, -60]}, 10, 1, prefit_posterior=b, log_scale=["R", "tau"])
+    with pytest.raises(NotImplementedError):
+        SBI_optimizer(dict(LIF_CONSTRAINTS), 10, 1, sample_conditional={"EL": -70})
+    fresh = SBI_optimizer(dict(LIF_CONSTRAINTS), 10, 1)
+    with pytest.raises(ValueError, match="No observation"):
+        fresh.get_result()
+    assert fresh.ask(5)["EL"].shape == (5,)              # prior proposal
