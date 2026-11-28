@@ -203,3 +203,27 @@ def test_model_json_round_trip():
     assert resolve_model("sNMO.b2_model.models:adIF") is models.adIF
     with pytest.raises(ValueError, match="Unknown model"):
         resolve_model("notAModel")
+
+
+def test_protocol_from_file(monkeypatch):
+    """Copy a protocol from a (synthetic, 50 kHz) recording; uneven sweep lengths are fine."""
+    import sNMO.sbi_tools.stimulus as stim
+    X, Y, C, _ = _synthetic_recording([50, -70, 70, -50])
+    Xl = [X[0, :-500], X[1], X[2], X[3]]          # uneven sweeps come back as lists from the loader
+    Yl = [Y[0, :-500], Y[1], Y[2], Y[3]]
+    Cl = [C[0, :-500], C[1], C[2], C[3]]
+    monkeypatch.setattr(stim, "load_recording", lambda path, inc=None, exc=None: (Xl, Yl, Cl))
+    p = stim.protocol_from_file("cell.nwb", [-70, -50, 50, 70], dt=0.1, pre=0.3, post=0.2)
+    assert p.n_sweeps == 4 and p.dt == 0.1
+    assert p.onset == pytest.approx(0.3) and p.offset == pytest.approx(1.3)
+    assert p.duration == pytest.approx(1.5)
+    np.testing.assert_allclose(p.amplitudes, [-70, -50, 50, 70])
+    assert p.subthreshold == [0, 1]
+    assert p.source["source_sweeps"] == [1, 3, 0, 2]
+    k_on = int(round(0.3 / 1e-4))
+    np.testing.assert_allclose(p.currents[:, k_on + 10], [-70, -50, 50, 70])
+    np.testing.assert_allclose(p.currents[:, k_on - 10], 0)
+    with pytest.raises(ValueError, match="no sweep with amplitude 90"):
+        stim.protocol_from_file("cell.nwb", [-70, 90])
+    q = StimulusProtocol.from_dict(p.to_dict(include_currents=True))
+    np.testing.assert_array_equal(q.currents, p.currents)

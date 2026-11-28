@@ -370,8 +370,11 @@ def compute_observation(feature_set, protocol, X, Y, C, spike_times=None, *, fea
     fs = get_feature_set(feature_set) if not isinstance(feature_set, FeatureSet) else feature_set
     if spike_times is None:
         from ..utils.snm_utils import detect_spike_times
-        Xa, Ya, Ca = (np.asarray(A, dtype=float) for A in (X, Y, C))
-        spike_times = detect_spike_times(Xa, Ya, Ca, **(detect_kwargs or {}))
+        from .stimulus import _as_sweeps
+        # one sweep at a time, so uneven sweep lengths (lists from the NWB loader) work too
+        spike_times = [detect_spike_times(x.reshape(1, -1), y.reshape(1, -1), c.reshape(1, -1),
+                                          **(detect_kwargs or {}))[0]
+                       for x, y, c in zip(_as_sweeps(X), _as_sweeps(Y), _as_sweeps(C))]
     aligned = align_recording_to_protocol(X, Y, C, protocol, spike_times=spike_times, amplitude_tol=amplitude_tol,
                                           duration_tol=duration_tol)
     x = fs.compute(batches_from_aligned(aligned, protocol), protocol, **(feature_kwargs or {}))[0]

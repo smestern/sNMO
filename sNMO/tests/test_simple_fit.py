@@ -1,7 +1,9 @@
 import sNMO
 from sNMO.b2_model.brian2_model import brian2_model
 import numpy as np
-from brian2 import *
+# explicit imports: `from brian2 import *` also imports brian2.test, which
+# pytest would collect and run as Brian2's entire test suite
+from brian2 import mV, ms, nS, pA, pF, second
 import matplotlib.pyplot as plt
 
 def test_simple_fit():

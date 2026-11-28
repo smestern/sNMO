@@ -171,3 +171,33 @@ def test_observation_from_padded_trace(tiny_run):
     x_obs, al = compute_observation(fs, p, X, Y, C, spike_times=spikes, return_aligned=True)
     np.testing.assert_allclose(al.shift, 0.2, atol=1e-12)
     np.testing.assert_allclose(x_obs, x_sim, rtol=1e-9, atol=1e-9)
+
+
+def test_observation_detects_spikes_with_ipfx():
+    """No spike_times given: IPFX detects them per sweep (uneven sweep lengths allowed)."""
+    pytest.importorskip("ipfx")
+    fs_hz, onset, n = 50_000, 1.02, 125_000
+    t = np.arange(n) / fs_hz
+    X, Y, C = [], [], []
+    for a in (50, -70, 70, -50):
+        c = np.zeros(n)
+        c[(t >= 0.02) & (t < 0.03)] = -100.0                       # test pulse
+        c[(t >= onset) & (t < onset + 1.0)] = a
+        v = -70.0 + 0.1 * c
+        if a > 0:
+            for s in (0.1, 0.25, 0.45):                            # 0.5 ms rise to +30 mV, 1 ms fall
+                k = int((onset + s) * fs_hz)
+                v[k:k + 25] = np.linspace(-50, 30, 25)
+                v[k + 25:k + 75] = np.linspace(30, -60, 50)
+        X.append(t)
+        Y.append(v)
+        C.append(c)
+    p = step_protocol([-70, -50, 50, 70])
+    fs = get_feature_set("standard")
+    x = dict(zip(fs.feature_names(p), compute_observation(fs, p, np.vstack(X), np.vstack(Y), np.vstack(C))))
+    assert x["rate[50]"] == pytest.approx(3.0) and x["rate[70]"] == pytest.approx(3.0)
+    assert x["isi[50]"] == pytest.approx(175.0, abs=0.5)
+    assert x["rate[-70]"] == 0 and x["vsteady[-70]"] == pytest.approx(-77.0)
+    X[0], Y[0], C[0] = X[0][:-1000], Y[0][:-1000], C[0][:-1000]    # uneven sweeps (list input)
+    x2 = compute_observation(fs, p, X, Y, C)
+    np.testing.assert_allclose(x2, list(x.values()))

@@ -6,7 +6,9 @@ brian2.prefs.codegen.target = 'numpy'
 
 try:
     from sNMO.b2_model.brian2_model import brian2_model
-    from brian2 import *
+    # explicit imports: `from brian2 import *` also imports brian2.test, which
+    # pytest would collect and run as Brian2's entire test suite
+    from brian2 import Equations, mV, ms, nS, pA, pF
     import numpy as np
 
     # Test 1: Existing test pattern (from test_simple_fit.py)

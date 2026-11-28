@@ -18,12 +18,12 @@ dependencies = [
     "Brian2>=2.5.4",
     "bayesian-optimization<2",  # nevergrad<=1.0.x imports UtilityFunction, removed in 2.0
     "elephant>=1.0.0",
-    "joblib>=1.2.0",
+    "joblib>=1.4.0",  # Parallel(return_as="generator_unordered") in sbi_tools.simulator
     "matplotlib>=3.7.2",
     "neo>=0.13.0",
     "networkx>=3.1",
     "nevergrad>=1.0.0",
-    "numpy",
+    "numpy<2.4",  # Brian2 2.9 calls ndarray.ptp, removed in numpy 2.4
     "pandas>=2.0.3",
     "POT>=0.9.3",
     "pyabf",
@@ -34,8 +34,9 @@ dependencies = [
 
 [project.optional-dependencies]
 sbi = [
-    "sbi>=0.21.0",
+    "sbi>=0.25; python_version>='3.10'",  # NPE / posterior_nn API; sbi >= 0.24 needs Python >= 3.10
     "torch>=2.1.0",
+    "six",  # sbi.analysis imports six without declaring it
 ]
 ax = [
     "ax-platform",
@@ -50,6 +51,9 @@ docs = [
     "furo",
 ]
 
+[project.scripts]
+snmo-posterior = "sNMO.create_posterior:main"
+
 [tool.setuptools.dynamic]
 version = {attr = "sNMO.__version__"}
 
@@ -58,3 +62,12 @@ include = ["sNMO*"]
 
 [tool.setuptools.package-data]
 sNMO = ["*.json", "*.npy"]
+
+[tool.pytest.ini_options]
+testpaths = ["sNMO/tests"]
+markers = ["slow: trains a small posterior (tens of seconds)"]
+filterwarnings = [
+    # pyparsing >= 3.3 deprecations triggered inside Brian2's parsers
+    "ignore:.*deprecated.*use.*:DeprecationWarning:brian2.*",
+    "ignore:.*deprecated.*use.*:DeprecationWarning:pyparsing.*",
+]
