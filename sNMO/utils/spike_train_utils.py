@@ -718,7 +718,7 @@ def compute_states(isi, spike_train=None, sil=25, burst=8, intraburst=25, tonic_
     state = np.zeros(binned_burst.shape)
     tonic_states = np.where(np.logical_and(binned_burst <= burst_state_thres, binned_tonic >= tonic_state_thres))[0]
     burst_states = np.where(np.logical_and(binned_burst >= burst_state_thres, binned_tonic <= tonic_state_thres))[0]
-    #transition states are not used in the paper, but are included here for completeness
+    #transition states are not used in the paper 2022, but are included here for completeness
     transition_states = np.where(np.logical_and(binned_burst >= burst_state_thres, binned_tonic >= tonic_state_thres))[0]
     #silence_states = np.where(np.logical_and(binned_burst <= burst_state_thres, binned_tonic < tonic_state_thres))[0] commented out as this is not used in the paper
     #also this is basically the same as 0
@@ -1641,3 +1641,178 @@ def plot_strong_diagnostic(res, ax=None, title=None):
         ax.set_title(title)
     ax.legend(fontsize=7)
     return ax
+
+#% WORD MUTUAL INFORMATION (stimulus label vs spike words) %#
+# Same letters/words and infinite-data (QE) correction as strong_entropy_rate
+# above, applied to I(word; label) = H(word) - sum_k p_k H(word | label=k)
+# with words pooled over many spike trains (e.g. all cells of a network state).
+# Pooling makes the word distributions well sampled even when a single train
+# is not; heterogeneity between trains then counts as noise.
+
+
+def _word_codes(counts, L, base):
+    """Integer code per sliding L-letter word (base-`base` digits); the
+    integer twin of :func:`_words_from_counts`, avoiding (n, L) arrays."""
+    n = counts.size
+    if n < L:
+        return np.empty(0, dtype=np.int64)
+    code = np.zeros(n - L + 1, dtype=np.int64)
+    for i in range(L):
+        code = code * base + counts[i:n - L + 1 + i]
+    return code
+
+
+def _mi_from_joint_bits(joint):
+    """Plug-in MI (bits) from a (labels x responses) count table."""
+    joint = np.asarray(joint, dtype=float)
+    N = joint.sum()
+    p_lab = joint.sum(axis=1) / N
+    h_cond = 0.0
+    for k in np.where(p_lab > 0)[0]:
+        p = joint[k][joint[k] > 0] / joint[k].sum()
+        h_cond += p_lab[k] * float(-(p * np.log2(p)).sum())
+    p = joint.sum(axis=0)
+    p = p[p > 0] / N
+    return float(-(p * np.log2(p)).sum()) - h_cond
+
+
+def _qe_mi_bits(ids, lab, n_lab, rng, H_qe=None):
+    """(plug-in, QE-corrected) MI in bits between word ids and labels. Each
+    entropy is extrapolated on a random permutation of its words so the N/2,
+    N/4 fractions mix trains and epochs. ``H_qe`` reuses a QE estimate of
+    H(W), which does not depend on the labels."""
+    R = int(ids.max()) + 1
+    joint = np.bincount(lab.astype(np.int64) * R + ids,
+                        minlength=n_lab * R).reshape(n_lab, R)
+    n_k = joint.sum(axis=1)
+    if H_qe is None:
+        H_qe = _size_extrapolated_entropy_bits(rng.permutation(ids))[0]
+    I_qe = H_qe
+    by_lab = np.split(ids[np.argsort(lab, kind="stable")], np.cumsum(n_k)[:-1])
+    for k in np.where(n_k > 0)[0]:
+        I_qe -= (n_k[k] / ids.size) * \
+            _size_extrapolated_entropy_bits(rng.permutation(by_lab[k]))[0]
+    return _mi_from_joint_bits(joint), float(I_qe), joint, H_qe
+
+
+def word_mutual_information(spike_trains, epochs, labels, dt_s=0.003,
+                            l_max=25, n_shuffle=0, n_boot=0, rng=None,
+                            l_min=1):
+    """Mutual information (bits/word) between a stimulus label and spike
+    words, pooled over spike trains, for word lengths T = L*dt, L = 1..l_max.
+
+    Words are built exactly as in :func:`strong_entropy_rate` (count letters
+    at resolution dt, sliding words that never span epoch boundaries). Each
+    entropy in I = H(W) - sum_k p_k H(W | k) is extrapolated to infinite data
+    size (Strong et al. 1998 Eq. 3; QE convention of Panzeri et al. 2007).
+
+    QE does not remove all bias once long words are undersampled (many rare
+    multi-spike words, e.g. from high-rate trains). The shuffle control
+    (Panzeri et al. 2007) re-estimates I with the epoch labels permuted
+    independently within each train, which keeps every train's own statistics
+    but destroys the stimulus relation; ``I_qe - I_shuf`` is then the
+    bias-subtracted MI, and T where ``I_qe`` does not clear the shuffle
+    distribution should not be interpreted.
+
+    Parameters
+    ----------
+    spike_trains : list of numpy.ndarray
+        Spike times (s), one array per train (e.g. per cell).
+    epochs : list of tuple
+        ``(t_start, t_end)`` pairs (s), shared by all trains.
+    labels : array-like
+        Stimulus label per epoch (epochs with equal labels are pooled).
+    dt_s : float, optional
+        Letter resolution dt (s), by default 0.003 as in fig 2.
+    l_max : int, optional
+        Maximum word length in letters, by default 25 (capped so integer
+        word codes cannot overflow).
+    n_shuffle : int, optional
+        Number of label shuffles per L for the bias control, by default 0.
+    n_boot : int, optional
+        If > 0, bootstrap over trains (resampling whole trains) at L = l_max
+        and return the plug-in MI of each resample in ``'I_boot'``. Plug-in
+        resamples carry extra bias from duplicated trains, so use their
+        spread (not their level) for confidence intervals.
+    rng : int or numpy.random.Generator, optional
+        Seed for permutations, shuffles and the bootstrap.
+    l_min : int, optional
+        Shortest word length in letters, by default 1. Set ``l_min = l_max``
+        to evaluate a single word length (e.g. per-train MI at T = l_max*dt).
+        A single train needs several epochs per label for the shuffle
+        control: with one epoch per label, permuting labels only renames
+        rows of the joint table and ``I_shuf == I_qe``.
+
+    Returns
+    -------
+    dict
+        Arrays over L: ``'T_s'``, ``'I_qe'``, ``'I_naive'``, ``'I_shuf'``
+        (mean QE MI over shuffles), ``'I_shuf_sd'``, ``'n_words'``,
+        ``'Ns_over_R'`` (min over labels of words per unique word). Plus
+        ``'I_boot'`` with shape (n_boot,).
+    """
+    rng = np.random.default_rng(rng)
+    epochs = [tuple(e) for e in epochs]
+    labels = np.asarray(labels)
+    if labels.size != len(epochs):
+        raise ValueError("need one label per epoch")
+    _, lab_idx = np.unique(labels, return_inverse=True)
+    n_lab = int(lab_idx.max()) + 1
+    n_train, n_ep = len(spike_trains), len(epochs)
+
+    # letters once per (train, epoch)
+    counts = [[_epoch_bin_counts(st, [e], dt_s)[0][0] for e in epochs]
+              for st in spike_trains]
+    base = 1 + max(int(c.max()) for row in counts for c in row if c.size)
+    # cap L so int64 word codes cannot overflow
+    l_max = int(min(l_max, np.floor(62 / np.log2(base)) if base > 1 else l_max))
+    l_values = np.arange(min(l_min, l_max), l_max + 1)
+    out = {k: np.full(l_values.size, np.nan)
+           for k in ("I_qe", "I_naive", "I_shuf", "I_shuf_sd", "n_words",
+                     "Ns_over_R")}
+    out["T_s"] = l_values * dt_s
+    out["I_boot"] = np.array([])
+    # label of each (train, epoch) block under each shuffle
+    shuf_maps = [np.stack([rng.permutation(lab_idx) for _ in range(n_train)])
+                 for _ in range(n_shuffle)]
+    for i, L in enumerate(l_values):
+        codes, blk = [], []
+        for t, row in enumerate(counts):
+            for e, c in enumerate(row):
+                w = _word_codes(c, L, base)
+                codes.append(w)
+                blk.append(np.full(w.size, t * n_ep + e, dtype=np.int64))
+        codes, blk = np.concatenate(codes), np.concatenate(blk)
+        if codes.size == 0:
+            break
+        _, ids = np.unique(codes, return_inverse=True)
+        trn, ep = blk // n_ep, blk % n_ep
+        lab = lab_idx[ep]
+        out["I_naive"][i], out["I_qe"][i], joint, H_qe = _qe_mi_bits(
+            ids, lab, n_lab, rng)
+        out["n_words"][i] = codes.size
+        n_k = joint.sum(axis=1)
+        out["Ns_over_R"][i] = float(min(n_k[k] / (joint[k] > 0).sum()
+                                        for k in np.where(n_k > 0)[0]))
+        if n_shuffle:
+            shuf = [_qe_mi_bits(ids, m.ravel()[blk], n_lab, rng, H_qe)[1]
+                    for m in shuf_maps]
+            out["I_shuf"][i], out["I_shuf_sd"][i] = np.mean(shuf), np.std(shuf)
+
+        if n_boot and L == l_values[-1]:
+            from scipy import sparse
+            # per-train joint tables, rows = train*n_lab + label
+            R = joint.shape[1]
+            per_train = sparse.csr_matrix(
+                (np.ones(ids.size), (trn * n_lab + lab, ids)),
+                shape=(n_train * n_lab, R))
+            rows = np.arange(n_train * n_lab)
+            boot = np.empty(n_boot)
+            for b in range(n_boot):
+                w = np.bincount(rng.integers(n_train, size=n_train),
+                                minlength=n_train)
+                A = sparse.csr_matrix((np.repeat(w, n_lab), (rows % n_lab, rows)),
+                                      shape=(n_lab, n_train * n_lab))
+                boot[b] = _mi_from_joint_bits((A @ per_train).toarray())
+            out["I_boot"] = boot
+    return out
