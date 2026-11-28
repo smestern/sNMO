@@ -1,0 +1,66 @@
+{
+  "tag": "posterior",
+  "output_dir": "posteriors",
+  "model": "adEx",
+  "prior": {
+    "constraints": "optimizer_settings",
+    "optimizer_settings_path": null,
+    "log_scale": "auto",
+    "log_ratio_threshold": 50,
+    "fixed": {}
+  },
+  "stimulus": {
+    "type": "steps",
+    "amplitudes": [-70, -50, 50, 70],
+    "onset": 0.3,
+    "offset": 1.3,
+    "duration": 1.5,
+    "dt": 0.1,
+    "holding": 0.0,
+    "subthreshold_sweeps": "negative",
+    "path": null,
+    "stim_names_inc": null,
+    "stim_names_exc": null,
+    "pre": 0.3,
+    "post": 0.2,
+    "amplitude_tol": 2.0
+  },
+  "features": {
+    "name": "standard",
+    "module": null,
+    "kwargs": {}
+  },
+  "simulation": {
+    "n_sims": 100000,
+    "chunk_size": 2000,
+    "n_workers": 1,
+    "seed": 0,
+    "codegen_target": "auto",
+    "sim_dt": null,
+    "record_dt": null,
+    "max_abs_feature": 1e4,
+    "resume": true
+  },
+  "training": {
+    "density_estimator": "maf",
+    "hidden_features": 50,
+    "num_transforms": 5,
+    "z_score_theta": "independent",
+    "z_score_x": "independent",
+    "training_batch_size": 512,
+    "learning_rate": 5e-4,
+    "validation_fraction": 0.1,
+    "stop_after_epochs": 20,
+    "max_num_epochs": 1000,
+    "device": "cpu"
+  },
+  "diagnostics": {
+    "n_holdout": 500,
+    "pairplot": true,
+    "n_pairplot_samples": 2000,
+    "sbc": true,
+    "n_sbc": 200,
+    "sbc_posterior_samples": 500
+  },
+  "legacy_pickles": false
+}

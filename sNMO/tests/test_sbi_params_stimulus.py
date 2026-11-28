@@ -165,3 +165,41 @@ def test_alignment_errors():
     assert align_recording_to_protocol(X4, Y4, C4, p, amplitude_tol=2.0).sweep_index == [0, 1, 2, 3]
     with pytest.raises(ValueError, match="No sweep"):
         align_recording_to_protocol(X4, Y4, C4, p, amplitude_tol=1.0)
+
+
+# ---------------------------------------------------------------- config / models
+
+def test_config_merge_and_overrides():
+    from sNMO.sbi_tools.config import apply_override, deep_merge, default_config, load_config
+    cfg = load_config({"simulation": {"n_sims": 10}, "prior": {"fixed": {"EL": [-70, "mV"]}}},
+                      overrides=["training.max_num_epochs=50", "stimulus.amplitudes=[-30, 40]", "model=adIF",
+                                 "features.kwargs.smooth_ms=2", "legacy_pickles=true"])
+    assert cfg["simulation"]["n_sims"] == 10 and cfg["simulation"]["chunk_size"] == 2000
+    assert cfg["training"]["max_num_epochs"] == 50
+    assert cfg["stimulus"]["amplitudes"] == [-30, 40]
+    assert cfg["model"] == "adIF" and cfg["legacy_pickles"] is True
+    assert cfg["prior"]["fixed"] == {"EL": [-70, "mV"]}
+    assert cfg["features"]["kwargs"] == {"smooth_ms": 2}
+    with pytest.raises(KeyError, match="simulation.nsims"):
+        deep_merge(default_config(), {"simulation": {"nsims": 1}})
+    with pytest.raises(KeyError, match="Unknown config key"):
+        apply_override(default_config(), "training.epochs=3")
+
+
+def test_model_json_round_trip():
+    from brian2 import Equations
+    from sNMO.b2_model import models
+    from sNMO.sbi_tools.config import model_from_json, model_to_json, resolve_model
+    for name in ("adEx", "asqEx", "adIF", "cadEx"):
+        assert model_to_json(name) == {"builtin": name}
+        d = model_to_json(getattr(models, name))         # full dict serialization
+        back = model_from_json(d)
+        assert back["eqs"] == getattr(models, name)["eqs"]
+        assert back["input_unit"] == getattr(models, name)["input_unit"]
+    custom = {"eqs": Equations("dv/dt = (EL - v)/tau : volt\nEL : volt\ntau : second"), "threshold": "v > 0*mV",
+              "reset": "v = EL", "refractory": "2*ms", "method": "euler"}
+    j = model_to_json(custom)
+    assert model_to_json(model_from_json(j)) == j       # stable
+    assert resolve_model("sNMO.b2_model.models:adIF") is models.adIF
+    with pytest.raises(ValueError, match="Unknown model"):
+        resolve_model("notAModel")
